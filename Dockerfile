@@ -21,4 +21,6 @@ RUN .venv/bin/python -m compileall -q main.py core products
 # 版本文件通过 volume 挂载
 RUN mkdir -p /app/output
 
-CMD ["uv", "run", "python", "main.py"]
+# 直接使用构建好的虚拟环境；uv run 每次启动都会先校验环境与锁文件，生产不需要
+ENV PATH="/app/.venv/bin:$PATH"
+CMD ["python", "main.py"]
