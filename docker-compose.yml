@@ -20,6 +20,8 @@ services:
       - LLM_BASE_URL=${LLM_BASE_URL:-}
       - GH_TOKEN=${GH_TOKEN:-}
       - TELEGRAPH_ACCESS_TOKEN=${TELEGRAPH_ACCESS_TOKEN:-}
+      - ALERT_BOT_TOKEN=${ALERT_BOT_TOKEN:-}
+      - ALERT_CHAT_ID=${ALERT_CHAT_ID:-}
     volumes:
       - ./output:/app/output
     restart: "no"

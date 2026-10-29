@@ -4,12 +4,12 @@
 将更新日志翻译成中文后推送到 Telegram 公开频道。Python >= 3.14，使用 uv 管理依赖。
 
 ```
-main.py              依次以子进程运行 4 个 checker，任一失败则非零退出
+main.py              依次以子进程运行 4 个 checker，任一失败则非零退出；连续失败时发私聊告警
 core/
   notify/            telegram.py（双语消息、编辑）、telegraph.py（长文发布）
   translate/         llm.py（翻译与摘要）、policy.py（placeholder 保护与校验）、cache.py；
                      translation_flow_prototype.py 为对比翻译流程的原型脚本，会真实调用 LLM，生产代码不导入
-  state/             message_state.py（已发送消息 ID、内容 hash、编辑次数）
+  state/             message_state.py（已发送消息 ID、内容 hash、编辑次数）、failure_alert.py（连续失败告警）
   utils/             clean.py（release body 清洗）、content.py（通知内容裁剪）
 products/<name>/
   checker.py         定时检查最新版本并推送（生产入口）
@@ -109,6 +109,12 @@ checker 流程：获取最新稳定版本 → 与 `output/<name>_latest_version.
 | `TELEGRAPH_ACCESS_TOKEN` | 超过 Telegram 4,096 字符时发布长文 | 超长消息发送失败 |
 | `TELEGRAPH_AUTHOR_NAME` / `TELEGRAPH_AUTHOR_URL` | Telegraph 文章署名 | 使用默认署名 |
 | `GH_TOKEN` | GitHub API 认证（Codex、OpenClaw、Hermes），速率上限 60 → 5,000 次/小时 | 匿名访问，易被限流 |
+| `ALERT_BOT_TOKEN` / `ALERT_CHAT_ID` | 失败告警的 bot 与**私聊** chat ID，不能填公开频道 | 只记录连续失败次数，不发送 |
+
+`main.py` 每轮结束后调用 `core/state/failure_alert.py`：同一工具连续失败 `ALERT_THRESHOLD`（3）次
+才告警一次，恢复成功后发一条恢复通知；计数保存在 `output/failure_alert_state.json`。
+单次失败多为 GitHub 超时，下一轮会自愈，所以不逐次告警。容器根本没能启动的情况不在覆盖范围内。
+新增环境变量时要同时加进 `docker-compose.yml` 的 `environment`，否则容器内读不到。
 
 `LLM_PROVIDER_ONLY` 和 reasoning 参数是 OpenRouter 扩展，换用其他端点时需按对方文档调整。
 不要使用 `GITHUB_TOKEN` 作为变量名（GitHub Actions 保留变量）。

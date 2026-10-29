@@ -9,7 +9,10 @@ import subprocess
 import sys
 import os
 
+from core.state import failure_alert
+
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+FAILURE_ALERT_STATE_FILE = os.path.join(SCRIPT_DIR, "output", "failure_alert_state.json")
 
 CHECKERS = [
     {
@@ -66,14 +69,14 @@ def main():
     print("版本更新监控工具")
     print("=" * 50)
 
-    success_count = 0
-    for checker in CHECKERS:
-        if run_checker(checker):
-            success_count += 1
+    results = {checker["name"]: run_checker(checker) for checker in CHECKERS}
+    success_count = sum(results.values())
 
     print(f"\n{'=' * 50}")
     print(f"检查完成: {success_count}/{len(CHECKERS)} 个工具检查成功")
     print("=" * 50)
+
+    failure_alert.report(results, FAILURE_ALERT_STATE_FILE)
 
     # 有检查失败时返回非零退出码，让 CI 能正确识别失败
     failed_count = len(CHECKERS) - success_count
