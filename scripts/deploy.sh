@@ -78,5 +78,8 @@ ssh "$DEPLOY_HOST" "flock -w 900 $DEPLOY_LOCK sh -c '
   docker compose build --quiet
   docker compose run --rm --no-deps version-checker \
     .venv/bin/python -c \"import main, products.claude_code.checker, products.codex.checker, products.openclaw.checker, products.hermes.checker\"
+  # 重建后旧镜像失去标签，Docker 不会自动回收；构建缓存只保留最近使用的 3GB
+  docker image prune -f >/dev/null
+  docker builder prune -f --keep-storage 3gb >/dev/null
 '"
 echo "✓ 部署完成，下一次 cron 将使用新镜像"

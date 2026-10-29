@@ -1,9 +1,9 @@
-FROM python:3.14-rc-alpine
+FROM python:3.14.10-alpine
 
 WORKDIR /app
 
-# 安装 uv
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
+# 安装 uv（固定版本，升级时同步修改）
+COPY --from=ghcr.io/astral-sh/uv:0.13.6 /uv /uvx /bin/
 
 # 复制依赖配置
 COPY pyproject.toml uv.lock ./

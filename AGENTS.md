@@ -120,10 +120,12 @@ checker 流程：获取最新稳定版本 → 与 `output/<name>_latest_version.
 
 - 生产主机、路径、日志位置等环境细节记录在 `AGENTS.local.md`（不入库）。若该文件存在，
   执行部署或排查生产问题前先阅读它。生产环境细节只写入该文件，不要写进本文件、docs 或提交信息。
-- 生产以 Docker 运行：宿主机 cron 每 30 分钟执行 `docker compose build` 和
-  `docker compose run --rm version-checker`，外层用 `flock` 防止重叠；
+- 生产以 Docker 运行：宿主机 cron 每 30 分钟只执行 `docker compose run --rm version-checker`，
+  外层用 `flock` 防止重叠；镜像只在部署时构建。
   状态通过 `./output:/app/output` 持久化，配置来自服务器上的 `.env`。
-- 部署使用 `scripts/deploy.sh`：运行测试 → rsync 同步代码 → 重建镜像并验证导入。
+- 部署使用 `scripts/deploy.sh`：运行测试 → rsync 同步代码 → 重建镜像并验证导入 → 清理旧镜像，
+  构建缓存保留最近使用的 3GB。
+- 基础镜像 `python` 与 `uv` 固定到具体版本；升级时修改 `Dockerfile` 并重新部署。
   目标读取自 `.deploy.env`（不入库，参考 `.deploy.env.example`）。可先用 `--dry-run` 核对同步列表，
   `--skip-tests` 跳过测试。同步和重建都持有与 cron 共用的 `flock` 锁（`DEPLOY_LOCK`，最多等待 900 秒），
   因此部署会等正在运行的检查结束后再执行。
