@@ -57,6 +57,10 @@ uv run python products/hermes/pusher.py --tag <tag> / --edit-tag <tag> / --edit-
   这些脚本都不发送新消息、不删除消息，也不读写 `output/` 下的版本记录和消息状态。
   修复已发布内容时只用它们原位编辑；pusher 和 `--force` 会发送新消息，不能用来修复。
 
+轮换服务器密钥用 `scripts/update_server_env.sh [VAR]`（在本机运行，目标读取自 `.deploy.env`，默认 `LLM_API_KEY`）：
+从 stdin 读取新值，`LLM_API_KEY` 先经 OpenRouter `/key` 校验，通过后持锁备份 `.env` 为 `.env.bak-<时间戳>`
+并只替换该变量。不需要重新部署，下一轮 cron 即生效。
+
 ## 数据流
 
 checker 流程：获取最新稳定版本 → 与 `output/<name>_latest_version.txt` 比对 →
