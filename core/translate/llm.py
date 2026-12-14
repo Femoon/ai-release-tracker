@@ -8,6 +8,8 @@ import functools
 import json
 import os
 import re
+import time
+from contextlib import contextmanager
 
 from core.translate import cache as translation_cache
 from core.translate.policy import (
@@ -97,12 +99,31 @@ def _client(base_url: str, api_key: str):
     return OpenAI(base_url=base_url, api_key=api_key, max_retries=0)
 
 
+@contextmanager
+def _model_slot():
+    """Serialize provider requests across this run's checker processes."""
+    run_dir = os.getenv("_TRACKER_RUN_DIR")
+    if not run_dir or os.name != "posix":
+        yield
+        return
+
+    import fcntl
+
+    with open(os.path.join(run_dir, "model.lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 def completion(*, model: str, api_key: str, **params):
     """调用 OpenAI 兼容的 Chat Completions 接口，LLM_BASE_URL 可切换端点。"""
     params.setdefault("timeout", _llm_timeout())
-    response = _client(_llm_base_url(), api_key).chat.completions.create(
-        model=_api_model_name(model), **params
-    )
+    client = _client(_llm_base_url(), api_key)
+    with _model_slot():
+        start = time.monotonic()
+        try:
+            response = client.chat.completions.create(model=_api_model_name(model), **params)
+        finally:
+            print(f"LLM 请求耗时 {time.monotonic() - start:.3f}s")
     # OpenRouter 在上游 provider 出错时可能以 200 返回 error 对象
     if error := getattr(response, "error", None):
         raise LLMError(f"接口返回错误: {error}")

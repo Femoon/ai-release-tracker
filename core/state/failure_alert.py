@@ -13,6 +13,8 @@
 import json
 import os
 
+from core.atomic import atomic_write
+
 ALERT_THRESHOLD = 3
 
 
@@ -30,9 +32,7 @@ def _read_state(state_file: str) -> dict:
 
 def _save_state(state_file: str, state: dict) -> None:
     try:
-        os.makedirs(os.path.dirname(state_file), exist_ok=True)
-        with open(state_file, "w", encoding="utf-8") as f:
-            json.dump(state, f, ensure_ascii=False, indent=2)
+        atomic_write(state_file, json.dumps(state, ensure_ascii=False, indent=2))
     except Exception as e:
         print(f"保存告警状态失败: {e}")
 

@@ -18,12 +18,15 @@ load_dotenv()
 
 # 添加项目根目录到路径
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+from core.utils.github import github_get
 from core.notify.telegram import send_bilingual_notification, edit_bilingual_notification
 from core.notify.telegraph import _strip_changelog_section
 from core.translate import translate_changelog
 from products.codex.releases import is_stable_cli_tag, is_stable_cli_release, tag_from_release_url
 from core.utils import clean_release_body
 from core.utils.content import limit_notification_content
+from core.atomic import atomic_write
+from core.state.message_state import has_receipt, record_delivery
 from core.state import (
     compute_body_hash,
     read_message_state as _read_message_state,
@@ -86,7 +89,7 @@ def verify_release_via_api(tag_name):
     api_url = GITHUB_RELEASE_BY_TAG_URL.format(tag=tag_name)
 
     try:
-        resp = requests.get(api_url, headers=github_headers(), timeout=10)
+        resp = github_get(api_url, headers=github_headers(), timeout=10)
     except requests.RequestException as e:
         print(f"  [验证失败] 网络错误: {e}")
         return None, "network_error"
@@ -151,7 +154,7 @@ def sanitize_xml(xml_text):
 def fetch_releases_feed():
     """从 GitHub 获取 releases Atom feed"""
     try:
-        response = requests.get(RELEASES_ATOM_URL, timeout=10)
+        response = github_get(RELEASES_ATOM_URL, timeout=10)
         response.raise_for_status()
         # 清理非法 XML 字符（如 Form Feed \x0c 等）
         return sanitize_xml(response.text), None
@@ -179,8 +182,7 @@ def parse_latest_stable_release(feed_xml):
         return None, None, None, None, f"xml_parse_error: {e}"
 
     entries = root.findall("atom:entry", ATOM_NS)
-    api_errors = []  # 记录 API 错误
-    found_stable = None  # 记录找到的稳定版本
+    candidates = {}
 
     for entry in entries:
         title_elem = entry.find("atom:title", ATOM_NS)
@@ -197,17 +199,29 @@ def parse_latest_stable_release(feed_xml):
             print(f"  [跳过] {title} (非 CLI 稳定版 tag: {tag_name_from_url})")
             continue
 
-        # 获取更新内容
-        content_elem = entry.find("atom:content", ATOM_NS)
-        content = ""
-        if content_elem is not None and content_elem.text:
-            content = clean_html_content(content_elem.text)
+        candidates.setdefault(tag_name_from_url, (title, link))
 
-        # 第二步：通过 API 验证是否为稳定 release
+    if candidates:
+        from concurrent.futures import ThreadPoolExecutor
+
+        # 按 feed 顺序消费结果。限制在途查询，任一 API 错误仍阻止推送。
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            checks = pool.map(verify_release_via_api, candidates, buffersize=4)
+            result = _select_verified_release(candidates, checks)
+        if result:
+            return result
+
+    print("  [备用] Atom 中没有稳定 CLI release，分页查询 GitHub Releases API")
+    return fetch_latest_stable_release_via_api()
+
+
+def _select_verified_release(candidates, checks):
+    api_errors = []
+    found_stable = None
+    for (tag_name_from_url, (title, link)), (release_data, status) in zip(
+        candidates.items(), checks, strict=True
+    ):
         print(f"  [验证] {title} (tag: {tag_name_from_url})")
-        release_data, status = verify_release_via_api(tag_name_from_url)
-
-        # 致命错误：立即返回，不继续尝试其他条目
         if status in ("auth_error", "json_error"):
             error_msg = {
                 "auth_error": "GitHub 认证失败（Token 无效或过期）",
@@ -240,8 +254,7 @@ def parse_latest_stable_release(feed_xml):
 
             # 记录找到的稳定版本，但不立即返回（需要检查是否有 API 错误）
             if found_stable is None or _cli_version_tuple(canonical_tag) > _cli_version_tuple(found_stable[0]):
-                content = clean_release_body(release_data.get("body") or "")
-                found_stable = (canonical_tag, title, content, link)
+                found_stable = (canonical_tag, title, release_data.get("body") or "", link)
 
             # Backports can precede the current CLI release in the feed too.
             continue
@@ -261,12 +274,10 @@ def parse_latest_stable_release(feed_xml):
         print(f"  [错误汇总] 检测到 API 错误: {error_summary}")
         return None, None, None, None, f"api_errors: {error_summary}"
 
-    # 返回找到的稳定版本
     if found_stable:
-        return found_stable[0], found_stable[1], found_stable[2], found_stable[3], None
-
-    print("  [备用] Atom 中没有稳定 CLI release，分页查询 GitHub Releases API")
-    return fetch_latest_stable_release_via_api()
+        tag, title, body, link = found_stable
+        return tag, title, clean_release_body(body), link, None
+    return None
 
 
 def fetch_latest_stable_release_via_api():
@@ -274,7 +285,7 @@ def fetch_latest_stable_release_via_api():
     latest = None
     for page in range(1, MAX_RELEASE_PAGES + 1):
         try:
-            response = requests.get(
+            response = github_get(
                 GITHUB_RELEASES_URL,
                 headers=github_headers(),
                 params={"per_page": 100, "page": page},
@@ -327,23 +338,6 @@ def _notification_content(content):
     return selected
 
 
-def clean_html_content(html_text):
-    """清理 HTML 标签，提取纯文本，然后调用共享清理函数"""
-    # 1. 先处理 HTML 实体（原始内容是 &lt;li&gt; 形式，可能有双重编码）
-    clean = html_text
-    # 处理可能的双重编码（&amp;amp; → &amp; → &）
-    while '&amp;' in clean:
-        clean = clean.replace('&amp;', '&')
-    clean = clean.replace('&lt;', '<').replace('&gt;', '>')
-    clean = clean.replace('&quot;', '"').replace('&#39;', "'")
-    # 2. 将 <li> 标签转换为换行+列表符号（使用 ASCII 字符兼容 Windows GBK 终端）
-    clean = re.sub(r'<li[^>]*>', '\n- ', clean)
-    # 3. 移除其他 HTML 标签
-    clean = re.sub(r'<[^>]+>', '', clean)
-    # 4. 调用共享清理函数进行进一步处理
-    return clean_release_body(clean)
-
-
 def read_saved_version():
     """读取本地保存的版本号"""
     if not os.path.exists(VERSION_FILE):
@@ -360,9 +354,7 @@ def read_saved_version():
 def save_version(version):
     """保存版本号到本地文件"""
     try:
-        os.makedirs(os.path.dirname(VERSION_FILE), exist_ok=True)
-        with open(VERSION_FILE, 'w', encoding='utf-8') as f:
-            f.write(version)
+        atomic_write(VERSION_FILE, version)
         return True
     except Exception as e:
         print(f"保存版本信息失败: {e}")
@@ -409,7 +401,7 @@ def resolve_saved_version_to_tag(saved_version):
     for possible_tag in possible_tags:
         api_url = GITHUB_RELEASE_BY_TAG_URL.format(tag=possible_tag)
         try:
-            resp = requests.get(api_url, headers=github_headers(), timeout=5)
+            resp = github_get(api_url, headers=github_headers(), timeout=5)
 
             if resp.status_code == 401:
                 # 认证失败，应该报错
@@ -607,8 +599,7 @@ def main():
         # 首次运行
         print("-" * 50)
         print(f"首次运行，已记录版本 {latest_tag}")
-        save_version(latest_tag)
-        return 0
+        return 0 if save_version(latest_tag) else 1
 
     # 智能解析保存的版本为 tag（处理旧格式和 title 编辑）
     saved_tag, was_resolved, resolve_error = resolve_saved_version_to_tag(saved_version)
@@ -661,12 +652,13 @@ def main():
                         f"检测到 Release Notes 已更新，但版本 {latest_tag} 已达每版本编辑上限，"
                         "跳过翻译和消息编辑"
                     )
-                    save_message_state(
+                    if not save_message_state(
                         latest_tag, saved_message_ids, current_body_hash,
                         edit_count=saved_edit_count,
-                    )
-                    if was_resolved:
-                        save_version(latest_tag)
+                    ):
+                        return 1
+                    if was_resolved and not save_version(latest_tag):
+                        return 1
                     return 0
 
                 print("-" * 50)
@@ -699,16 +691,21 @@ def main():
                         latest_tag, edit_result["message_ids"], current_body_hash,
                         edit_count=saved_edit_count + 1,
                     ):
-                        print("⚠️ 消息状态保存失败（不影响主流程）")
+                        print("消息已编辑，但状态保存失败")
+                        return 1
                 else:
                     print("消息编辑失败，保留消息状态以便下次重试")
                     return 1
 
         # 如果刚刚解析了旧格式，更新版本文件
-        if was_resolved:
-            save_version(latest_tag)
+        if was_resolved and not save_version(latest_tag):
+            return 1
         return 0
     else:
+        if has_receipt(read_message_state(), latest_tag):
+            print("已找到发送回执，仅恢复版本记录")
+            return 0 if save_version(latest_tag) else 1
+
         # 有新版本
         print("-" * 50)
         print(f"发现新版本！ {saved_version} → {latest_tag}")
@@ -767,21 +764,11 @@ def main():
             print("⚠️  Telegram 通知发送失败")
             return 1
 
-        if not save_version(latest_tag):
-            print("通知已发送，但版本记录保存失败")
-            return 1
-
-        # 保存消息状态（用于后续 body 更新时编辑消息）；新版本重置 edit_count=0
-        if notify_result["message_ids"]:
-            body_hash = compute_body_hash(latest_content)
-            if not save_message_state(
-                latest_tag, notify_result["message_ids"], body_hash, edit_count=0,
-            ):
-                print("⚠️ 消息状态保存失败（不影响主流程）")
-            else:
-                print(f"消息状态已保存 (message_ids: {notify_result['message_ids']})")
-
-        return 0
+        saved = record_delivery(
+            latest_tag, notify_result["message_ids"], latest_content,
+            save_message=save_message_state, save_version=save_version,
+        )
+        return 0 if saved else 1
 
 
 if __name__ == "__main__":

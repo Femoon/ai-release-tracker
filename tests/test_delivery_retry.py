@@ -43,6 +43,20 @@ class DeliveryRetryTests(unittest.TestCase):
             translate = stack.enter_context(patch.object(module, "translate_changelog", return_value="修复错误。"))
             yield version, state, body, translate
 
+    def test_receipt_recovers_version_write_failure_without_resending(self):
+        for module, old, new in CASES:
+            with self.subTest(product=module.__name__), self.scenario(module, old, new) as (version, _, _, translate):
+                with patch.object(module, "send_bilingual_notification",
+                                  return_value={"success": True, "message_ids": [123]}) as send:
+                    with patch.object(module, "save_version", return_value=False):
+                        self.assertEqual(module.main(), 1)
+                    self.assertEqual(version.read_text(), old)
+                    self.assertEqual(module.read_message_state()["message_ids"], [123])
+                    self.assertEqual(module.main(), 0)
+                    self.assertEqual(version.read_text(), new)
+                    send.assert_called_once()
+                    translate.assert_called_once()
+
     def test_failed_delivery_retries_and_only_then_advances(self):
         for module, old, new in CASES:
             with self.subTest(product=module.__name__), self.scenario(module, old, new) as (version, state, _, _):

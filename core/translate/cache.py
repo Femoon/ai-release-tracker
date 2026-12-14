@@ -68,7 +68,7 @@ def set(text: str, model: str, translated: str, kind: str = "translate") -> None
             "created_at": int(time.time()),
             "translated": translated,
         }
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False, indent=2)
+        from core.atomic import atomic_write
+        atomic_write(path, json.dumps(payload, ensure_ascii=False, indent=2), durable=False)
     except Exception as e:
         print(f"翻译缓存写入失败 (忽略): {e}")

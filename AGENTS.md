@@ -4,13 +4,13 @@
 将更新日志翻译成中文后推送到 Telegram 公开频道。Python >= 3.14，使用 uv 管理依赖。
 
 ```
-main.py              依次以子进程运行 4 个 checker，任一失败则非零退出；连续失败时发私聊告警
+main.py              在 POSIX 上并行运行 4 个 checker 子进程，任一失败则非零退出；连续失败时发私聊告警
 core/
   notify/            telegram.py（双语消息、编辑）、telegraph.py（长文发布）
   translate/         llm.py（翻译与摘要）、policy.py（placeholder 保护与校验）、cache.py；
                      translation_flow_prototype.py 为对比翻译流程的原型脚本，会真实调用 LLM，生产代码不导入
   state/             message_state.py（已发送消息 ID、内容 hash、编辑次数）、failure_alert.py（连续失败告警）
-  utils/             clean.py（release body 清洗）、content.py（通知内容裁剪）
+  utils/             clean.py（release body 清洗）、content.py（通知内容裁剪）、github.py（条件请求）
 products/<name>/
   checker.py         定时检查最新版本并推送（生产入口）
   pusher.py          手动批量补推历史版本
@@ -73,6 +73,13 @@ checker 流程：获取最新稳定版本 → 与 `output/<name>_latest_version.
 | Codex | Releases Atom feed，逐个用 Releases API 校验 | 仅 `rust-vX.Y.Z` 且非 draft/prerelease；按版本号而非发布顺序取最大 |
 | OpenClaw | Releases API；拆分的 `CHANGELOG/<version>.md` | 已发布、非 prerelease；内容标为 unreleased/beta 时拒绝 |
 | Hermes | Releases API（Atom 备用） | 稳定 CalVer tag |
+
+`main.py` 为本轮子进程创建临时目录（内部传递的 `_TRACKER_RUN_DIR`，无需外部配置），
+通过文件锁串行调用模型。长文摘要与 Telegraph 发布并行，完成后才发 Telegram。
+GitHub 响应缓存位于 `output/github_cache/`。304 只复用对应请求的响应正文，
+仍须独立校验每个版本及拆分日志，并检查待重试的通知。请求失败不能使用过期响应。
+手动单跑 checker 不使用此缓存。发送成功后先写消息回执，再写版本记录；
+若版本记录写入失败，下一轮遇到同一版本的有效回执时只恢复版本记录。
 
 已发送版本若 release notes 后续变化，checker 会原位编辑已有消息，每个版本最多编辑
 `MAX_EDITS_PER_VERSION` 次（`core/state/message_state.py`，当前为 1）。

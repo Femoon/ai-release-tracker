@@ -15,6 +15,8 @@ import hashlib
 import json
 import os
 
+from core.atomic import atomic_write
+
 # 每个版本号下允许的最大编辑次数。超过即只更新 hash、跳过翻译和消息编辑。
 MAX_EDITS_PER_VERSION = 1
 
@@ -56,15 +58,13 @@ def save_message_state(
 ) -> bool:
     """保存消息状态到文件"""
     try:
-        os.makedirs(os.path.dirname(state_file), exist_ok=True)
         state = {
             "version": version,
             "message_ids": message_ids,
             "body_hash": body_hash,
             "edit_count": edit_count,
         }
-        with open(state_file, "w", encoding="utf-8") as f:
-            json.dump(state, f, ensure_ascii=False, indent=2)
+        atomic_write(state_file, json.dumps(state, ensure_ascii=False, indent=2))
         return True
     except Exception as e:
         print(f"保存消息状态失败: {e}")
@@ -95,3 +95,22 @@ def is_edit_locked(state: dict | None, version: str) -> bool:
     if state.get("version") != version:
         return False
     return state.get("edit_count", 0) >= MAX_EDITS_PER_VERSION
+
+
+def has_receipt(state: dict | None, version: str) -> bool:
+    """A matching message ID proves delivery even if the version write failed."""
+    return bool(state and state.get("version") == version and state.get("message_ids"))
+
+
+def record_delivery(version, message_ids, body, *, save_message, save_version) -> bool:
+    """Persist the receipt first so the next run can recover a torn update."""
+    receipt_ok = True
+    if message_ids:
+        receipt_ok = save_message(version, message_ids, compute_body_hash(body), edit_count=0)
+        if not receipt_ok:
+            print("通知已发送，但消息状态保存失败")
+    # Still prevent duplicate posts if only the message state file was unwritable.
+    if not save_version(version):
+        print("通知已发送，但版本记录保存失败")
+        return False
+    return receipt_ok

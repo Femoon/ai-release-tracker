@@ -305,6 +305,25 @@ uv tool install -U hermes-agent
         mock_translate.assert_not_called()
         mock_send.assert_not_called()
 
+    def test_recover_delivered_release_before_continuing_batch(self):
+        old = release("v2026.8.27", "0.20.6", "2026-08-27T12:06:53Z")
+        new = release("v2026.8.31", "0.21.0", "2026-08-31T19:29:49Z")
+        with tempfile.TemporaryDirectory() as tmp:
+            version = Path(tmp, "version")
+            version.write_text(old["tag"])
+            with (
+                patch.object(checker, "VERSION_FILE", str(version)),
+                patch.object(checker, "MESSAGE_STATE_FILE", str(Path(tmp, "receipt"))),
+                patch.object(checker, "fetch_releases", return_value=([new, old], "test", None)),
+                patch.object(checker, "notify_release", return_value=(True, [42])) as send,
+                patch.object(sys, "argv", ["checker.py"]),
+            ):
+                with patch.object(checker, "save_version", return_value=False):
+                    self.assertEqual(checker.main(), 1)
+                self.assertEqual(checker.main(), 0)
+                self.assertEqual(version.read_text(), new["tag"])
+                send.assert_called_once()
+
     def test_first_run_records_latest_as_baseline(self):
         older = release("v2026.8.27", "0.20.6", "2026-08-27T12:06:53Z")
         latest = release("v2026.8.31", "0.21.0", "2026-08-31T19:29:49Z")

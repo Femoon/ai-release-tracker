@@ -6,6 +6,9 @@
 """
 
 import subprocess
+import time
+from concurrent.futures import ThreadPoolExecutor
+from tempfile import TemporaryDirectory
 import sys
 import os
 
@@ -34,15 +37,14 @@ CHECKERS = [
 ]
 
 
-def run_checker(checker):
+def run_checker(checker, run_dir):
     """运行单个版本检查脚本"""
-    print(f"\n{'=' * 50}")
-    print(f"检查 {checker['name']} 版本更新")
-    print("=" * 50)
+    start = time.monotonic()
 
     try:
         # 设置子进程使用 UTF-8 编码
         env = os.environ.copy()
+        env['_TRACKER_RUN_DIR'] = run_dir
         env['PYTHONIOENCODING'] = 'utf-8'
         result = subprocess.run(
             [sys.executable, checker["script"]],
@@ -51,14 +53,12 @@ def run_checker(checker):
             encoding='utf-8',
             env=env,
         )
-        # 输出子进程的标准输出
-        if result.stdout:
-            print(result.stdout, end='')
-        # 输出子进程的错误信息
-        if result.stderr:
-            print(result.stderr, end='')
-        if result.returncode != 0:
-            print(f"脚本退出码: {result.returncode}")
+        # 一次输出同一产品的日志，避免并发检查交错打印。
+        log = result.stdout + result.stderr
+        if result.returncode:
+            log += f"\n脚本退出码: {result.returncode}\n"
+        print(f"\n{'=' * 50}\n检查 {checker['name']} 版本更新\n{log}"
+              f"\n检查耗时 {checker['name']} {time.monotonic()-start:.3f}s")
         return result.returncode == 0
     except (subprocess.SubprocessError, OSError) as e:
         print(f"运行 {checker['name']} 检查脚本失败: {e}")
@@ -69,7 +69,13 @@ def main():
     print("版本更新监控工具")
     print("=" * 50)
 
-    results = {checker["name"]: run_checker(checker) for checker in CHECKERS}
+    start = time.monotonic()
+    # 各产品状态独立。保留子进程隔离，仅在调用共享 LLM 时串行。
+    workers = len(CHECKERS) if os.name == "posix" else 1
+    with TemporaryDirectory() as run_dir, ThreadPoolExecutor(max_workers=workers) as pool:
+        tasks = {c["name"]: pool.submit(run_checker, c, run_dir) for c in CHECKERS}
+        results = {name: task.result() for name, task in tasks.items()}
+    print(f"本轮耗时 {time.monotonic()-start:.3f}s")
     success_count = sum(results.values())
 
     print(f"\n{'=' * 50}")

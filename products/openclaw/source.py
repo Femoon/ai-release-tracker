@@ -5,6 +5,8 @@ import re
 
 import requests
 
+from core.utils.github import github_get
+
 API_URL = "https://api.github.com/repos/openclaw/openclaw/releases"
 RAW_URL = "https://raw.githubusercontent.com/openclaw/openclaw/main"
 VERSION_RE = re.compile(r"v?(\d{4}\.\d{1,2}\.\d{1,2}(?:-\d+)?)")
@@ -18,7 +20,7 @@ def _get_json(url, **kwargs):
     headers = {"Accept": "application/vnd.github+json"}
     if token := os.getenv("GH_TOKEN"):
         headers["Authorization"] = f"Bearer {token}"
-    response = requests.get(url, headers=headers, timeout=30, **kwargs)
+    response = github_get(url, headers=headers, timeout=30, **kwargs)
     response.raise_for_status()
     return response.json()
 
@@ -46,7 +48,7 @@ def release_content(release):
     if not body or split_notes:
         # The root changelog is now an index. Never parse its first entry as
         # a release; fetch a matching split file after confirming publication.
-        response = requests.get(f"{RAW_URL}/CHANGELOG/{version}.md", timeout=30)
+        response = github_get(f"{RAW_URL}/CHANGELOG/{version}.md", timeout=30)
         if response.status_code == 404:
             if split_notes:
                 raise ValueError(f"OpenClaw {version} linked changelog is unavailable")

@@ -1,6 +1,7 @@
 import contextlib
 import io
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -27,6 +28,23 @@ class CodexReleaseFilterTests(unittest.TestCase):
         verify.side_effect = lambda tag: (release(tag), 'stable')
         result = checker.parse_latest_stable_release(feed('rust-v0.153.1', 'rust-v0.155.0', 'rust-v0.154.0'))
         self.assertEqual(result[0], 'rust-v0.155.0')
+
+    @patch.object(checker, "verify_release_via_api")
+    def test_parallel_verification_deduplicates_and_fails_closed(self, verify):
+        barrier = threading.Barrier(2, timeout=5)
+        def check(tag):
+            barrier.wait()
+            if tag == "rust-v0.155.0":
+                return None, "network_error"
+            return release(tag), "stable"
+
+        verify.side_effect = check
+        result = checker.parse_latest_stable_release(
+            feed("rust-v0.154.0", "rust-v0.154.0", "rust-v0.155.0")
+        )
+        self.assertEqual(verify.call_count, 2)
+        self.assertIsNone(result[0])
+        self.assertIn("network_error", result[-1])
 
     def test_tag_whitelist(self):
         for tag in ('python-v0.154.0', 'js-v0.154.0', 'rust-v0.154.0-alpha.1',

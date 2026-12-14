@@ -20,6 +20,8 @@ from core.notify.telegram import edit_bilingual_notification, send_bilingual_not
 from core.translate import translate_changelog
 from products.openclaw.content import select_notification_content
 from products.openclaw.source import fetch_release_changelog, release_url
+from core.atomic import atomic_write
+from core.state.message_state import has_receipt, record_delivery
 from core.state import (
     compute_body_hash,
     read_message_state as _read_message_state,
@@ -142,9 +144,7 @@ def read_saved_version():
 def save_version(version):
     """保存版本号到本地文件"""
     try:
-        os.makedirs(os.path.dirname(VERSION_FILE), exist_ok=True)
-        with open(VERSION_FILE, 'w', encoding='utf-8') as f:
-            f.write(version)
+        atomic_write(VERSION_FILE, version)
         return True
     except Exception as e:
         print(f"保存版本信息失败: {e}")
@@ -248,8 +248,7 @@ def main():
     if saved_version is None:
         # 首次运行
         print(f"首次运行，已记录版本 {latest_version}")
-        save_version(latest_version)
-        return 0
+        return 0 if save_version(latest_version) else 1
     elif saved_version == latest_version:
         # 版本相同，检查内容是否有更新
         print("-" * 50)
@@ -272,10 +271,11 @@ def main():
                         f"检测到 CHANGELOG 已更新，但版本 {latest_version} 已达每版本编辑上限，"
                         "跳过翻译和消息编辑"
                     )
-                    save_message_state(
+                    if not save_message_state(
                         latest_version, saved_message_ids, current_body_hash,
                         edit_count=saved_edit_count,
-                    )
+                    ):
+                        return 1
                     return 0
 
                 print("-" * 50)
@@ -303,7 +303,8 @@ def main():
                         latest_version, edit_result["message_ids"], current_body_hash,
                         edit_count=saved_edit_count + 1,
                     ):
-                        print("消息状态保存失败（不影响主流程）")
+                        print("消息已编辑，但状态保存失败")
+                        return 1
                 else:
                     print("消息编辑失败，保留消息状态以便下次重试")
                     return 1
@@ -314,6 +315,10 @@ def main():
         if not _is_newer_version(latest_version, saved_version):
             print(f"远程版本 {latest_version} 不高于本地记录 {saved_version}，跳过")
             return 0
+
+        if has_receipt(read_message_state(), latest_version):
+            print("已找到发送回执，仅恢复版本记录")
+            return 0 if save_version(latest_version) else 1
 
         # 有新版本
         print(f"发现新版本！ {saved_version} -> {latest_version}")
@@ -348,21 +353,11 @@ def main():
             print("Telegram 通知发送失败")
             return 1
 
-        if not save_version(latest_version):
-            print("通知已发送，但版本记录保存失败")
-            return 1
-
-        # 保存消息状态（用于后续内容更新时编辑消息）；新版本重置 edit_count=0
-        if notify_result["message_ids"]:
-            body_hash = compute_body_hash(notification_content)
-            if not save_message_state(
-                latest_version, notify_result["message_ids"], body_hash, edit_count=0,
-            ):
-                print("消息状态保存失败（不影响主流程）")
-            else:
-                print(f"消息状态已保存 (message_ids: {notify_result['message_ids']})")
-
-        return 0
+        saved = record_delivery(
+            latest_version, notify_result["message_ids"], notification_content,
+            save_message=save_message_state, save_version=save_version,
+        )
+        return 0 if saved else 1
 
 
 if __name__ == "__main__":

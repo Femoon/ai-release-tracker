@@ -391,6 +391,23 @@ def _telegraph_notification_message(
     return f"{title}{link_line}"
 
 
+def _publish_with_summary(*, original, **kwargs):
+    """Once translation passed, both operations depend only on the release."""
+    from concurrent.futures import ThreadPoolExecutor
+    from core.notify.telegraph import publish_changelog
+    from core.translate.llm import summarize_changelog
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        summary = pool.submit(summarize_changelog, original)
+        article = publish_changelog(original=original, **kwargs)
+        try:
+            return article, summary.result()
+        except Exception as exc:
+            # 摘要不可用时仍需发送长文链接。发布异常由调用方处理。
+            print(f"生成摘要异常: {type(exc).__name__}")
+            return article, ""
+
+
 def send_bilingual_notification(
     version: str,
     original: str,
@@ -435,13 +452,7 @@ def send_bilingual_notification(
     if msgs["is_oversized"]:
         print(f"消息超长 ({msgs['combined_length']} 字符)，发布到 Telegraph")
 
-        from core.notify.telegraph import publish_changelog
-        from core.translate.llm import summarize_changelog
-
-        summary = summarize_changelog(original)
-
-        # Telegraph：发布完整中英文对照（上游已去掉 Changelog）
-        telegraph_result = publish_changelog(
+        telegraph_result, summary = _publish_with_summary(
             title=title,
             original=original,
             translated=translated,
@@ -540,12 +551,7 @@ def edit_bilingual_notification(
     if msgs["is_oversized"]:
         print(f"消息超长 ({msgs['combined_length']} 字符)，发布到 Telegraph")
 
-        from core.notify.telegraph import publish_changelog
-        from core.translate.llm import summarize_changelog
-
-        summary = summarize_changelog(original)
-
-        telegraph_result = publish_changelog(
+        telegraph_result, summary = _publish_with_summary(
             title=title,
             original=original,
             translated=translated,

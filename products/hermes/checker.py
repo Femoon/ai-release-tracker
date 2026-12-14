@@ -17,7 +17,10 @@ load_dotenv()
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
+from core.utils.github import github_get
 from core.notify.telegram import edit_bilingual_notification, send_bilingual_notification
+from core.atomic import atomic_write
+from core.state.message_state import has_receipt, record_delivery
 from core.state import (
     compute_body_hash,
     is_edit_locked,
@@ -82,7 +85,7 @@ def fetch_releases_api(per_page=10, stop_at_tag=None, paginate_all=False):
     page = 1
     while True:
         try:
-            response = requests.get(
+            response = github_get(
                 RELEASES_API_URL,
                 params={"per_page": per_page, "page": page},
                 headers=github_headers(),
@@ -156,7 +159,7 @@ def parse_atom_releases(feed_xml):
 
 def fetch_releases_atom():
     try:
-        response = requests.get(RELEASES_ATOM_URL, timeout=15)
+        response = github_get(RELEASES_ATOM_URL, timeout=15)
         response.raise_for_status()
         return parse_atom_releases(response.text), None
     except (requests.RequestException, ET.ParseError) as exc:
@@ -237,9 +240,7 @@ def read_saved_version():
 
 def save_version(version):
     try:
-        os.makedirs(os.path.dirname(VERSION_FILE), exist_ok=True)
-        with open(VERSION_FILE, "w", encoding="utf-8") as file:
-            file.write(version)
+        atomic_write(VERSION_FILE, version)
         return True
     except OSError as exc:
         print(f"保存 Hermes 版本文件失败: {exc}")
@@ -379,15 +380,19 @@ def main():
         print(f"处理 {display_version(release)}")
         if release["body"]:
             print(release["body"])
+        if has_receipt(read_message_state(), release["tag"]):
+            print("已找到发送回执，仅恢复版本记录")
+            if not save_version(release["tag"]):
+                return 1
+            continue
         success, message_ids = notify_release(release)
         if not success:
             return 1
-        if not save_version(release["tag"]):
+        if not record_delivery(
+            release["tag"], message_ids, release["body"],
+            save_message=save_message_state, save_version=save_version,
+        ):
             return 1
-        if message_ids:
-            save_message_state(
-                release["tag"], message_ids, compute_body_hash(release["body"]), edit_count=0
-            )
         print(f"Hermes 版本状态已更新为 {release['tag']}")
     return 0
 
