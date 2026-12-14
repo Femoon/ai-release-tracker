@@ -150,25 +150,20 @@ LLM_MODEL=openrouter/deepseek/deepseek-v4-flash-0731
 docker compose build
 ```
 
-### 手动运行一次
+### 常驻守护运行（推荐）
 
 ```bash
-docker compose run --rm version-checker
+docker compose up -d
+docker compose logs -f
 ```
 
-### 配置定时任务
-
-推荐使用宿主机 cron 定时调用容器：
+### 手动单次运行
 
 ```bash
-# 编辑 crontab
-crontab -e
-
-# 每小时检查一次
-0 * * * * cd /path/to/ai-release-tracker && docker compose run --rm version-checker >> /var/log/ai-release-tracker.log 2>&1
+docker compose run --rm version-checker python main.py --once
 ```
 
-docker-compose 会自动读取项目根目录的 `.env` 文件。
+docker-compose 会自动读取项目根目录的 `.env` 文件。注意不要与宿主机 cron 同时运行，也不要在 cron 里直接调用不带 `--once` 的 `docker compose run --rm version-checker`。
 
 ## 工作原理
 

@@ -72,18 +72,22 @@ checker 流程：获取最新稳定版本 → 与 `output/<name>_latest_version.
 
 | 产品 | 数据源 | 稳定版判定 |
 |------|--------|-----------|
-| Claude Code | GitHub raw `CHANGELOG.md` | CHANGELOG 中最新的 `## x.y.z` |
-| Codex | Releases Atom feed，按版本号降序用 Releases API 校验 | 仅 `rust-vX.Y.Z` 且非 draft/prerelease；确认最高稳定版后短路，更高版本出错则 fail-closed |
+| Claude Code | GitHub raw `CHANGELOG.md` | CHANGELOG 中最新的 `## x.y.z`（仅严格高于本地版本时推送，拒绝回退重推） |
+| Codex | Releases Atom feed，按版本号降序用 Releases API 校验 | 仅 `rust-vX.Y.Z` 且非 draft/prerelease；校验返回 `tag_name` 一致，确认最高稳定版后短路，更高版本出错则 fail-closed；`Last-Modified` 缓存每 30 分钟强制无条件刷新一次 |
 | OpenClaw | Releases API；拆分的 `CHANGELOG/<version>.md` | 已发布、非 prerelease；内容标为 unreleased/beta 时拒绝 |
 | Hermes | Releases API（Atom 备用） | 稳定 CalVer tag |
 
-`main.py` 在单进程内用线程池并发运行 4 个 checker，共享进程级 HTTP 连接池（`core/utils/http.py`）
-和内存+磁盘双层 ETag 缓存，并通过线程锁 + 文件锁（`_TRACKER_RUN_DIR`）串行调用模型。
+`main.py` 在单进程内用线程池并发运行 4 个 checker，通过共享持久化卷上的 `output/.runner.lock`
+保证跨进程单实例互斥，共享进程级 HTTP 连接池（`core/utils/http.py`）和内存+磁盘双层条件缓存，
+并通过线程锁 + 文件锁（`_TRACKER_RUN_DIR`）串行调用模型。守护模式下对持续失败的产品按产品指数退避
+（上限 30 分钟），避免高频轮询放大 LLM 失败消耗；收到 `SIGTERM`/`SIGINT` 后进入 draining 状态，
+不再发起新的 LLM 或 Telegram 外部发送，仅等待已发出的请求写完回执后安全退出。
 长文摘要与 Telegraph 发布并行，完成后才发 Telegram。
 GitHub 响应缓存位于 `output/github_cache/`（守护模式下常驻内存并通过 `stat` 校验外部变更）。
 304 只复用对应请求的响应正文，仍须独立校验每个版本及拆分日志，并检查待重试的通知。请求失败不能使用过期响应。
 手动单跑 checker 不使用此缓存。发送成功后先写消息回执，再写版本记录；
 若版本记录写入失败，下一轮遇到同一版本的有效回执时只恢复版本记录。
+已存在的版本状态文件不可读或为空时 fail-closed，拒绝按首次运行覆盖基线。
 
 已发送版本若 release notes 后续变化，checker 会原位编辑已有消息，每个版本最多编辑
 `MAX_EDITS_PER_VERSION` 次（`core/state/message_state.py`，当前为 1）。
@@ -150,8 +154,8 @@ GitHub 响应缓存位于 `output/github_cache/`（守护模式下常驻内存�
   清理旧镜像，构建缓存保留最近使用的 3GB。
 - 基础镜像 `python` 与 `uv` 固定到具体版本；升级时修改 `Dockerfile` 并重新部署。
   目标读取自 `.deploy.env`（不入库，参考 `.deploy.env.example`）。可先用 `--dry-run` 核对同步列表，
-  `--skip-tests` 跳过测试。同步和重建都持有与 cron 共用的 `flock` 锁（`DEPLOY_LOCK`，最多等待 900 秒），
-  因此部署会等正在运行的检查结束后再执行。
+  `--skip-tests` 跳过测试。宿主机侧 `flock`（`DEPLOY_LOCK`，最多等待 900 秒）串行化部署与密钥轮换；
+  守护容器自身通过 `SIGTERM` draining（`stop_grace_period: 60s`）与 `output/.runner.lock` 防止重建期间重复推送。
 - `deploy.sh` 同步的是当前工作区，包括未提交的改动。只想部署已提交的代码时，先用 `git archive HEAD`
   导出到临时目录、复制 `.deploy.env` 后在那里运行；不要用 `git worktree`，它的 `.git` 是文件，
   不受 `--exclude=/.git/` 排除，会被同步到服务器。

@@ -112,9 +112,40 @@ trap - EXIT
 if [ "${#value}" -gt 8 ]; then tail_hint="…${value: -4}"; else tail_hint="${#value} 个字符"; fi
 echo "✓ 已更新 $env_file 中的 $var（$tail_hint）"
 echo "  备份: $backup"
-if [ -n "$(cd "$dir" && docker compose ps -q version-checker 2>/dev/null || true)" ]; then
+cid="$(cd "$dir" && docker compose ps -q version-checker)"
+if [ -n "$cid" ]; then
+  rotate_ts="$(date +%s)"
   (cd "$dir" && docker compose up -d --force-recreate --no-build version-checker)
-  echo "✓ 已重建守护容器使新配置生效"
+  ready=0
+  new_cid=""
+  state=""
+  restarts=""
+  for _ in $(seq 1 60); do
+    new_cid="$(cd "$dir" && docker compose ps -aq version-checker)"
+    if [ -n "$new_cid" ] && [ "$new_cid" != "$cid" ]; then
+      state="$(docker inspect -f '{{.State.Status}}' "$new_cid")"
+      restarts="$(docker inspect -f '{{.RestartCount}}' "$new_cid")"
+      if [ "$state" = "running" ] && [ "$restarts" = "0" ]; then
+        if docker exec "$new_cid" python -c "import main, sys; sys.exit(main.check_health(min_ts=float(sys.argv[1])))" "$rotate_ts" >/dev/null 2>&1; then
+          sleep 2
+          state2="$(docker inspect -f '{{.State.Status}}' "$new_cid")"
+          restarts2="$(docker inspect -f '{{.RestartCount}}' "$new_cid")"
+          if [ "$state2" = "running" ] && [ "$restarts2" = "0" ]; then
+            ready=1
+            break
+          fi
+        fi
+      fi
+    fi
+    sleep 1
+  done
+  if [ "$ready" != "1" ]; then
+    echo "✗ 守护容器重建校验失败（old=$cid new=${new_cid:-none} state=${state:-unknown} restarts=${restarts:-unknown}）" >&2
+    exit 1
+  fi
+  echo "✓ 已重建并验证守护容器（$new_cid, $state, restarts=$restarts），新配置已生效"
+else
+  echo "ℹ️  当前未检测到运行中的守护容器；需通过 docker compose up -d --force-recreate 重新创建容器使新配置生效"
 fi
 REMOTE
 

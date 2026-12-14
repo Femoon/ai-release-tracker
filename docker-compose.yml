@@ -29,7 +29,7 @@ services:
     volumes:
       - ./output:/app/output
     restart: unless-stopped
-    stop_grace_period: 30s
+    stop_grace_period: 60s
     logging:
       driver: "json-file"
       options:

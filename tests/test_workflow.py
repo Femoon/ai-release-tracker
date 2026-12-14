@@ -1,9 +1,12 @@
 import io
+import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
 from pathlib import Path
@@ -12,11 +15,18 @@ from unittest.mock import Mock, patch
 import requests
 
 import main
+from core import runtime
 from core.atomic import atomic_write
+from core.notify import telegram
 from core.notify.telegram import _publish_with_summary
 from core.state import failure_alert
+from core.translate import llm
 from core.translate.llm import _model_slot
 from core.utils import github, http
+from products.claude_code import checker as claude_checker
+from products.codex import checker as codex_checker
+from products.hermes import checker as hermes_checker
+from products.openclaw import checker as openclaw_checker
 from products.openclaw import source
 
 
@@ -113,7 +123,7 @@ class GithubCacheTests(unittest.TestCase):
         self.get.side_effect = [response(200, b'["cached"]', '"v1"'), response(304)]
         first = github.github_get(self.url)
         self.assertEqual(first.json(), ["cached"])
-        with patch.object(Path, "read_bytes", side_effect=AssertionError("should hit memory cache")):
+        with patch("builtins.open", side_effect=AssertionError("should hit memory cache")):
             second = github.github_get(self.url)
         self.assertEqual(second.status_code, 200)
         self.assertEqual(second.json(), ["cached"])
@@ -129,6 +139,57 @@ class GithubCacheTests(unittest.TestCase):
         sent_headers = self.get.call_args.kwargs["headers"]
         self.assertEqual(sent_headers["If-Modified-Since"], "Sat, 12 Dec 2026 22:01:05 GMT")
         self.assertNotIn("If-None-Match", sent_headers)
+
+    def test_max_age_forces_unconditional_refresh_after_expiry(self):
+        first_resp = response(200, b'{"body":"initial"}', 'W/"1"')
+        first_resp.headers["Last-Modified"] = "Sat, 12 Dec 2026 22:01:05 GMT"
+        second_resp = response(200, b'{"body":"edited"}', 'W/"2"')
+        second_resp.headers["Last-Modified"] = "Sat, 12 Dec 2026 22:01:05 GMT"
+        self.get.side_effect = [first_resp, response(304), second_resp]
+
+        with patch.object(github.time, "time", side_effect=[1000.0, 1100.0, 3000.0, 3000.0]):
+            github.github_get(self.url, prefer_last_modified=True, max_age_seconds=1800)
+            within = github.github_get(self.url, prefer_last_modified=True, max_age_seconds=1800)
+            self.assertEqual(within.json()["body"], "initial")
+            self.assertIn("If-Modified-Since", self.get.call_args.kwargs["headers"])
+
+            refreshed = github.github_get(self.url, prefer_last_modified=True, max_age_seconds=1800)
+            self.assertEqual(refreshed.json()["body"], "edited")
+            refreshed_headers = self.get.call_args.kwargs.get("headers", {})
+            self.assertNotIn("If-Modified-Since", refreshed_headers)
+            self.assertNotIn("If-None-Match", refreshed_headers)
+
+    def test_unexpected_304_on_expired_unconditional_refresh_raises(self):
+        first_resp = response(200, b'{"body":"initial"}', 'W/"1"')
+        first_resp.headers["Last-Modified"] = "Sat, 12 Dec 2026 22:01:05 GMT"
+        self.get.side_effect = [first_resp, response(304)]
+        with patch.object(github.time, "time", side_effect=[1000.0, 4000.0]):
+            github.github_get(self.url, prefer_last_modified=True, max_age_seconds=1800)
+            with self.assertRaises(requests.RequestException):
+                github.github_get(self.url, prefer_last_modified=True, max_age_seconds=1800)
+
+    def test_future_dated_cache_timestamp_triggers_unconditional_refresh(self):
+        first_resp = response(200, b'{"body":"future"}', 'W/"1"')
+        first_resp.headers["Last-Modified"] = "Sat, 12 Dec 2026 22:01:05 GMT"
+        second_resp = response(200, b'{"body":"fresh"}', 'W/"2"')
+        self.get.side_effect = [first_resp, second_resp]
+        with patch.object(github.time, "time", side_effect=[5000.0, 1000.0, 1000.0]):
+            github.github_get(self.url, prefer_last_modified=True, max_age_seconds=1800)
+            refreshed = github.github_get(self.url, prefer_last_modified=True, max_age_seconds=1800)
+        self.assertEqual(refreshed.json()["body"], "fresh")
+        self.assertNotIn("If-Modified-Since", self.get.call_args.kwargs.get("headers", {}))
+
+    def test_mem_get_stat_permission_error_degrades_to_fresh_request(self):
+        self.get.side_effect = [
+            response(200, b'["first"]', '"v1"'),
+            response(200, b'["fresh"]', '"v2"'),
+        ]
+        github.github_get(self.url)
+        with patch.object(Path, "stat", side_effect=PermissionError("denied")), \
+                patch("builtins.open", side_effect=PermissionError("denied")):
+            res = github.github_get(self.url)
+        self.assertEqual(res.json(), ["fresh"])
+        self.assertNotIn("If-None-Match", self.get.call_args.kwargs.get("headers", {}))
 
 
 class HttpPoolAndLazyImportTests(unittest.TestCase):
@@ -191,9 +252,13 @@ class WorkflowTests(unittest.TestCase):
         def run(checker, run_dir):
             barrier.wait()
             return checker in main.CHECKERS[:2]
-        with patch.object(main, "run_checker", side_effect=run), patch.object(
-            main.failure_alert, "report"
-        ) as report, self.assertRaises(SystemExit) as result:
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.dict(os.environ, {"TRACKER_DAEMON": ""}), \
+                patch.object(main, "HEARTBEAT_FILE", str(Path(tmp) / ".heartbeat")), \
+                patch.object(main, "RUNNER_LOCK_FILE", str(Path(tmp) / ".runner.lock")), \
+                patch.object(main, "run_checker", side_effect=run), \
+                patch.object(main.failure_alert, "report") as report, \
+                self.assertRaises(SystemExit) as result:
             main.main()
         self.assertEqual(result.exception.code, 2)
         report.assert_called_once_with(
@@ -257,20 +322,164 @@ class WorkflowTests(unittest.TestCase):
             self.assertIn("RuntimeError: boom", output)
             self.assertTrue(Path(tmp, ".heartbeat").exists())
 
-    def test_daemon_runs_bounded_cycles_and_writes_heartbeat(self):
+    def test_daemon_runs_bounded_cycles_reuses_pool_and_restores_signals(self):
         calls = []
-        def fake_cycle(run_dir, pool=None):
-            calls.append((run_dir, pool is not None))
-            return {c["name"]: True for c in main.CHECKERS}
+        orig_sigterm = signal.getsignal(signal.SIGTERM)
+        def fake_cycle(run_dir, pool=None, checkers=None, *, cycle_num=1):
+            calls.append((run_dir, pool, checkers, cycle_num))
+            main._write_heartbeat(cycles=cycle_num)
+            return {c["name"]: True for c in (checkers or main.CHECKERS)}
 
         stop = threading.Event()
-        with patch.object(main, "run_cycle", side_effect=fake_cycle):
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(main, "HEARTBEAT_FILE", str(Path(tmp) / ".heartbeat")), \
+                patch.object(main, "RUNNER_LOCK_FILE", str(Path(tmp) / ".runner.lock")), \
+                patch.object(main, "run_cycle", side_effect=fake_cycle):
             rc = main.run_daemon(0.01, stop_event=stop, max_cycles=2)
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(calls), 2)
+            # Same run_dir and warm ThreadPoolExecutor object reused across cycles.
+            self.assertEqual(calls[0][0], calls[1][0])
+            self.assertIsNotNone(calls[0][1])
+            self.assertIs(calls[0][1], calls[1][1])
+            hb = json.loads(Path(tmp, ".heartbeat").read_text(encoding="utf-8"))
+            self.assertEqual(hb["pid"], os.getpid())
+            self.assertEqual(hb["cycles"], 2)
+            self.assertEqual(main.check_health(str(Path(tmp) / ".heartbeat")), 0)
+        self.assertEqual(signal.getsignal(signal.SIGTERM), orig_sigterm)
+
+    def test_check_health_requires_completed_cycle_and_handles_invalid_interval(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hb = Path(tmp) / ".heartbeat"
+            main._write_heartbeat(str(hb), cycles=0)
+            self.assertEqual(main.check_health(str(hb)), 1)
+            main._write_heartbeat(str(hb), cycles=1)
+            self.assertEqual(main.check_health(str(hb), min_ts=time.time() + 100.0), 1)
+            self.assertEqual(main.check_health(str(hb), min_ts=time.time() - 1.0), 0)
+            with patch.dict(os.environ, {"TRACKER_CHECK_INTERVAL": "not-a-number"}):
+                self.assertEqual(main.check_health(str(hb)), 0)
+            with patch.dict(os.environ, {"TRACKER_CHECK_INTERVAL": "nan"}):
+                self.assertEqual(main.check_health(str(hb)), 0)
+
+    def test_daemon_backs_off_only_failing_product_deterministically(self):
+        ran_per_cycle = []
+        # Virtual clock: cycle 1 starts at t=0, ends at t=1 (Alpha fails -> next_due = 0 + 240 = 240);
+        # cycle 2 starts at t=120 (Alpha skipped, Beta runs);
+        # cycle 3 starts at t=240 (Alpha due again and recovers).
+        clock = [0.0, 1.0, 120.0, 121.0, 240.0, 241.0]
+        idx = {"i": 0}
+        def fake_monotonic():
+            val = clock[min(idx["i"], len(clock) - 1)]
+            idx["i"] += 1
+            return val
+
+        def fake_cycle(run_dir, pool=None, checkers=None, *, cycle_num=1):
+            names = [c["name"] for c in checkers]
+            ran_per_cycle.append(names)
+            # Fail Alpha on cycle 1 only, succeed on cycle 3.
+            return {name: not (name == "Alpha" and cycle_num == 1) for name in names}
+
+        checkers = [
+            {"name": "Alpha", "module": "fake.alpha", "script": ""},
+            {"name": "Beta", "module": "fake.beta", "script": ""},
+        ]
+        stop = threading.Event()
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(main, "CHECKERS", checkers), \
+                patch.object(main, "HEARTBEAT_FILE", str(Path(tmp) / ".heartbeat")), \
+                patch.object(main, "RUNNER_LOCK_FILE", str(Path(tmp) / ".runner.lock")), \
+                patch.object(main, "run_cycle", side_effect=fake_cycle), \
+                patch.object(main.time, "monotonic", side_effect=fake_monotonic), \
+                patch.object(stop, "wait", return_value=False):
+            rc = main.run_daemon(120.0, stop_event=stop, max_cycles=3)
         self.assertEqual(rc, 0)
-        self.assertEqual(len(calls), 2)
-        # Same run_dir and warm thread pool reused across cycles.
-        self.assertEqual(calls[0][0], calls[1][0])
-        self.assertTrue(calls[0][1] and calls[1][1])
+        self.assertEqual(ran_per_cycle, [["Alpha", "Beta"], ["Beta"], ["Alpha", "Beta"]])
+
+    @unittest.skipUnless(os.name == "posix", "runner lock requires flock")
+    def test_runner_lock_blocks_overlapping_process(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_path = Path(tmp) / ".runner.lock"
+            with runtime.acquire_runner_lock(lock_path):
+                code = (
+                    "import sys\n"
+                    "from core import runtime\n"
+                    "try:\n"
+                    f"    with runtime.acquire_runner_lock({str(lock_path)!r}):\n"
+                    "        sys.exit(0)\n"
+                    "except runtime.RunnerLockBusy:\n"
+                    "    sys.exit(42)\n"
+                )
+                proc = subprocess.run(
+                    [sys.executable, "-c", code],
+                    cwd=str(Path(__file__).resolve().parents[1]),
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(proc.returncode, 42, msg=proc.stderr + proc.stdout)
+                with patch.object(main, "RUNNER_LOCK_FILE", str(lock_path)):
+                    self.assertEqual(main.run_daemon(0.01, max_cycles=1), 1)
+
+    def test_shutdown_draining_blocks_new_llm_and_telegram_deliveries(self):
+        try:
+            runtime.request_shutdown()
+            with patch("core.notify.telegram.http_post", side_effect=AssertionError("must not post")):
+                res1 = telegram.send_telegram_message("hi", bot_token="tok", chat_id="1")
+                res2 = telegram.send_bilingual_notification(
+                    "1.0.0", "orig", "译文", "Tool", bot_token="tok", chat_id="1"
+                )
+            self.assertFalse(res1["success"])
+            self.assertFalse(res2["success"])
+            with patch.object(llm, "_client", side_effect=AssertionError("must not create client")):
+                with self.assertRaises(runtime.ShutdownRequested):
+                    llm.completion(model="m", api_key="k", messages=[])
+                self.assertEqual(llm.translate_changelog("notes", model="m", api_key="k"), "")
+                self.assertEqual(llm.summarize_changelog("notes", model="m", api_key="k"), "")
+        finally:
+            runtime.reset_shutdown()
+
+    def test_claude_code_rejects_version_rollback_and_malformed_state(self):
+        with patch.object(claude_checker, "fetch_changelog", return_value="## 2.1.50\n\n- Old\n"), \
+                patch.object(claude_checker, "read_saved_version", return_value="2.1.51"), \
+                patch.object(claude_checker, "translate_changelog") as translate, \
+                patch.object(claude_checker, "send_bilingual_notification") as send, \
+                patch.object(claude_checker, "save_version") as save:
+            self.assertEqual(claude_checker.main(argv=[]), 0)
+            translate.assert_not_called()
+            send.assert_not_called()
+            save.assert_not_called()
+
+        with patch.object(claude_checker, "fetch_changelog", return_value="## 2.1.50\n\n- Old\n"), \
+                patch.object(claude_checker, "read_saved_version", return_value="2.1.51x"), \
+                patch.object(claude_checker, "translate_changelog") as translate, \
+                patch.object(claude_checker, "send_bilingual_notification") as send, \
+                patch.object(claude_checker, "save_version") as save:
+            self.assertEqual(claude_checker.main(argv=[]), 1)
+            translate.assert_not_called()
+            send.assert_not_called()
+            save.assert_not_called()
+
+    def test_openclaw_rejects_malformed_saved_version(self):
+        self.assertEqual(openclaw_checker._parse_version_tuple("2026.9.1-2"), (2026, 9, 1, 2))
+        for bad in ("2026.9.bad", "2026.9", "2026", "2026.9.1.2"):
+            with self.subTest(saved_version=bad), \
+                    patch.object(openclaw_checker, "fetch_changelog", return_value="## 2026.9.1\n\n- Notes\n"), \
+                    patch.object(openclaw_checker, "read_saved_version", return_value=bad), \
+                    patch.object(openclaw_checker, "translate_changelog") as translate, \
+                    patch.object(openclaw_checker, "send_bilingual_notification") as send, \
+                    patch.object(openclaw_checker, "save_version") as save:
+                self.assertEqual(openclaw_checker.main(argv=[]), 1)
+                translate.assert_not_called()
+                send.assert_not_called()
+                save.assert_not_called()
+
+    def test_empty_existing_version_file_fails_closed_for_all_checkers(self):
+        for mod in (claude_checker, codex_checker, openclaw_checker, hermes_checker):
+            with self.subTest(checker=mod.__name__), tempfile.TemporaryDirectory() as tmp:
+                vf = Path(tmp) / "version.txt"
+                vf.write_text("   \n", encoding="utf-8")
+                with patch.object(mod, "VERSION_FILE", str(vf)):
+                    with self.assertRaises(RuntimeError):
+                        mod.read_saved_version()
 
     def test_failure_alert_skips_redundant_disk_write_when_unchanged(self):
         with tempfile.TemporaryDirectory() as tmp:

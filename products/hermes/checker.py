@@ -241,14 +241,17 @@ def pending_releases(releases, saved_tag):
 
 
 def read_saved_version():
-    if not os.path.exists(VERSION_FILE):
-        return None
+    """读取本地保存的版本号；文件不存在返回 None，存在但不可读/为空时 fail-closed 抛错。"""
     try:
         with open(VERSION_FILE, "r", encoding="utf-8") as file:
-            return file.read().strip() or None
-    except OSError as exc:
-        print(f"读取 Hermes 版本文件失败: {exc}")
+            value = file.read().strip()
+    except FileNotFoundError:
         return None
+    except OSError as exc:
+        raise RuntimeError(f"读取 Hermes 版本文件失败: {exc}") from exc
+    if not value:
+        raise RuntimeError("Hermes 版本文件为空，拒绝按首次运行覆盖基线")
+    return value
 
 
 def save_version(version):
@@ -355,7 +358,11 @@ def main(argv=None):
 
     print("正在检查 Hermes Agent 更新...")
     print("-" * 50)
-    saved_tag = None if args.force else read_saved_version()
+    try:
+        saved_tag = None if args.force else read_saved_version()
+    except RuntimeError as exc:
+        print(f"⚠️  {exc}")
+        return 1
     releases, source, error = fetch_releases(saved_tag=saved_tag)
     if error:
         print(f"Hermes 版本源获取失败: {error}")

@@ -8,6 +8,7 @@ import os
 import re
 import requests
 
+from core.runtime import is_shutting_down
 from core.utils.http import http_post
 
 
@@ -184,6 +185,10 @@ def send_telegram_message(message: str, bot_token: str = None, chat_id: str = No
     Returns:
         dict: {"success": bool, "message_id": int or None}
     """
+    if is_shutting_down():
+        print("进程正在退出，取消新的 Telegram 发送")
+        return {"success": False, "message_id": None}
+
     bot_token = bot_token or os.getenv("TELEGRAM_BOT_TOKEN", "")
     chat_id = chat_id or os.getenv("TELEGRAM_CHAT_ID", "")
 
@@ -208,14 +213,26 @@ def send_telegram_message(message: str, bot_token: str = None, chat_id: str = No
         "disable_web_page_preview": True,
     }
 
+    if is_shutting_down():
+        print("进程正在退出，取消新的 Telegram 发送")
+        return {"success": False, "message_id": None}
+
     try:
         response = http_post(url, json=data, timeout=10)
         response.raise_for_status()
         result = response.json()
-        message_id = result.get("result", {}).get("message_id")
+        if not isinstance(result, dict) or result.get("ok") is not True:
+            desc = result.get("description", "unknown error") if isinstance(result, dict) else "invalid response"
+            print(f"Telegram 通知发送失败: {desc}")
+            return {"success": False, "message_id": None}
+        payload = result.get("result")
+        message_id = payload.get("message_id") if isinstance(payload, dict) else None
+        if not isinstance(message_id, int) or isinstance(message_id, bool) or message_id <= 0:
+            print(f"Telegram 通知响应缺少有效正整数 message_id ({message_id!r})，视为发送失败")
+            return {"success": False, "message_id": None}
         print(f"Telegram 通知发送成功 (message_id: {message_id})")
         return {"success": True, "message_id": message_id}
-    except requests.RequestException as e:
+    except (requests.RequestException, ValueError) as e:
         print(f"Telegram 通知发送失败: {_safe_request_error(e, bot_token)}")
         return {"success": False, "message_id": None}
 
@@ -238,6 +255,10 @@ def edit_telegram_message(
     Returns:
         dict: {"success": bool, "message_id": int or None}
     """
+    if is_shutting_down():
+        print("进程正在退出，取消新的 Telegram 编辑")
+        return {"success": False, "message_id": None}
+
     bot_token = bot_token or os.getenv("TELEGRAM_BOT_TOKEN", "")
     chat_id = chat_id or os.getenv("TELEGRAM_CHAT_ID", "")
 
@@ -261,6 +282,10 @@ def edit_telegram_message(
         "parse_mode": "MarkdownV2",
         "disable_web_page_preview": True,
     }
+
+    if is_shutting_down():
+        print("进程正在退出，取消新的 Telegram 编辑")
+        return {"success": False, "message_id": None}
 
     try:
         response = http_post(url, json=data, timeout=10)
@@ -440,6 +465,10 @@ def send_bilingual_notification(
     Returns:
         dict: {"success": bool, "message_ids": list[int], "telegraph_url": str | None}
     """
+    if is_shutting_down():
+        print("进程正在退出，取消新的双语通知发送")
+        return {"success": False, "message_ids": [], "telegraph_url": None}
+
     version_url = version_url or release_source_url(title, version)
     msgs = _build_bilingual_messages(
         version,
@@ -535,6 +564,10 @@ def edit_bilingual_notification(
     Returns:
         dict: {"success": bool, "message_ids": list[int]}
     """
+    if is_shutting_down():
+        print("进程正在退出，取消新的双语通知编辑")
+        return {"success": False, "message_ids": []}
+
     if not message_ids:
         print("没有可编辑的消息 ID")
         return {"success": False, "message_ids": []}

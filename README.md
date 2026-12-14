@@ -150,23 +150,20 @@ The project includes automated version checking (`.github/workflows/version-chec
 docker compose build
 ```
 
+### Run as Persistent Daemon (Recommended)
+
+```bash
+docker compose up -d
+docker compose logs -f
+```
+
 ### Run Once
 
 ```bash
-docker compose run --rm version-checker
+docker compose run --rm version-checker python main.py --once
 ```
 
-### Scheduled Task (Cron)
-
-```bash
-# Edit crontab
-crontab -e
-
-# Check every hour
-0 * * * * cd /path/to/ai-release-tracker && docker compose run --rm version-checker >> /var/log/ai-release-tracker.log 2>&1
-```
-
-docker-compose auto-loads the `.env` file from project root.
+docker-compose auto-loads the `.env` file from project root. Do not schedule bare `docker compose run --rm version-checker` from cron alongside the daemon container.
 
 ## How It Works
 

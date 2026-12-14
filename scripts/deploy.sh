@@ -72,15 +72,50 @@ echo "==> 同步代码到 $DEPLOY_HOST:$DEPLOY_PATH"
 rsync "${rsync_args[@]}" ./ "$DEPLOY_HOST:$DEPLOY_PATH/"
 
 echo "==> 重建镜像、验证并重启守护容器"
-ssh "$DEPLOY_HOST" "flock -w 900 $DEPLOY_LOCK sh -c '
-  set -e
-  cd $DEPLOY_PATH
-  docker compose build --quiet
-  docker compose run --rm --no-deps version-checker \
-    .venv/bin/python -c \"import main, products.claude_code.checker, products.codex.checker, products.openclaw.checker, products.hermes.checker\"
-  docker compose up -d --force-recreate --remove-orphans
-  # 重建后旧镜像失去标签，Docker 不会自动回收；构建缓存只保留最近使用的 3GB
-  docker image prune -f >/dev/null
-  docker builder prune -f --keep-storage 3gb >/dev/null
-'"
-echo "✓ 部署完成，守护容器已使用新镜像启动"
+read -r -d '' remote_deploy <<'REMOTE' || true
+set -euo pipefail
+dir="$1"; lock="$2"
+exec 9>"$lock"
+flock -w 900 9 || { echo "等待锁超时: $lock" >&2; exit 1; }
+cd "$dir"
+docker compose build --quiet
+docker compose run --rm --no-deps version-checker \
+  .venv/bin/python -c "import main, products.claude_code.checker, products.codex.checker, products.openclaw.checker, products.hermes.checker"
+deploy_ts="$(date +%s)"
+docker compose up -d --force-recreate --remove-orphans
+ready=0
+state=""
+restarts=""
+for _ in $(seq 1 60); do
+  cid="$(docker compose ps -aq version-checker)"
+  if [ -n "$cid" ]; then
+    state="$(docker inspect -f '{{.State.Status}}' "$cid")"
+    restarts="$(docker inspect -f '{{.RestartCount}}' "$cid")"
+    if [ "$state" = "running" ] && [ "$restarts" = "0" ]; then
+      if docker exec "$cid" python -c "import main, sys; sys.exit(main.check_health(min_ts=float(sys.argv[1])))" "$deploy_ts" >/dev/null 2>&1; then
+        sleep 2
+        state2="$(docker inspect -f '{{.State.Status}}' "$cid")"
+        restarts2="$(docker inspect -f '{{.RestartCount}}' "$cid")"
+        if [ "$state2" = "running" ] && [ "$restarts2" = "0" ]; then
+          ready=1
+          break
+        fi
+      fi
+    fi
+  fi
+  sleep 1
+done
+if [ "$ready" != "1" ]; then
+  echo "✗ 守护容器启动校验失败（state=${state:-unknown} restarts=${restarts:-unknown}）" >&2
+  docker compose logs --tail 30 >&2 || true
+  exit 1
+fi
+# 重建后旧镜像失去标签，Docker 不会自动回收；构建缓存只保留最近使用的 3GB
+docker image prune -f >/dev/null
+docker builder prune -f --keep-storage 3gb >/dev/null
+REMOTE
+
+encoded="$(printf '%s' "$remote_deploy" | base64 | tr -d '\n')"
+ssh "$DEPLOY_HOST" \
+  "bash -c \"\$(printf %s $encoded | base64 -d)\" deploy $DEPLOY_PATH $DEPLOY_LOCK"
+echo "✓ 部署完成，守护容器已通过首轮健康校验"

@@ -108,11 +108,13 @@ def verify_release_via_api(tag_name):
     try:
         # Binary asset download counts churn ETag every second; Last-Modified
         # still changes on release edits while allowing 304 reuse in between.
+        # Bound staleness with a 30-minute unconditional refresh for same-second edits.
         resp = github_get(
             api_url,
             headers=github_headers(),
             timeout=10,
             prefer_last_modified=True,
+            max_age_seconds=1800,
         )
     except requests.RequestException as e:
         print(f"  [验证失败] 网络错误: {e}")
@@ -139,10 +141,19 @@ def verify_release_via_api(tag_name):
         print(f"  [验证失败] JSON 解析错误: {e}")
         return None, "json_error"
 
-    # 检查 draft 和 prerelease 标志
-    if data.get("draft", False):
+    if not isinstance(data, dict):
+        return None, "json_error"
+
+    # 校验返回 release 与请求的 tag 一致，避免异常响应替代更高版本
+    if data.get("tag_name") != tag_name:
+        return None, "api_error_tag_mismatch"
+
+    # 检查 draft 和 prerelease 标志（缺失或非 bool 视为异常响应）
+    if not isinstance(data.get("draft"), bool) or not isinstance(data.get("prerelease"), bool):
+        return None, "json_error"
+    if data["draft"]:
         return None, "draft"
-    if data.get("prerelease", False):
+    if data["prerelease"]:
         return None, "prerelease"
 
     if not is_stable_cli_release(data):
@@ -352,6 +363,13 @@ def fetch_latest_stable_release_via_api():
         if not isinstance(releases, list) or any(not isinstance(item, dict) for item in releases):
             return None, None, None, None, "releases_api: invalid_response"
 
+        if any(
+            is_stable_cli_tag(item.get("tag_name"))
+            and (not isinstance(item.get("draft"), bool) or not isinstance(item.get("prerelease"), bool))
+            for item in releases
+        ):
+            return None, None, None, None, "releases_api: invalid_release_metadata"
+
         stable = [item for item in releases if is_stable_cli_release(item)]
         # GitHub's release ordering is not semantic-version ordering: an older
         # backport can precede a newer CLI version, including across pages.
@@ -389,16 +407,17 @@ def _notification_content(content):
 
 
 def read_saved_version():
-    """读取本地保存的版本号"""
-    if not os.path.exists(VERSION_FILE):
-        return None
-
+    """读取本地保存的版本号；文件不存在返回 None，存在但不可读/为空时 fail-closed 抛错。"""
     try:
         with open(VERSION_FILE, 'r', encoding='utf-8') as f:
-            return f.read().strip()
-    except Exception as e:
-        print(f"读取本地版本文件失败: {e}")
+            value = f.read().strip()
+    except FileNotFoundError:
         return None
+    except OSError as e:
+        raise RuntimeError(f"读取本地版本文件失败: {e}") from e
+    if not value:
+        raise RuntimeError("本地版本文件为空，拒绝按首次运行覆盖基线")
+    return value
 
 
 def save_version(version):
@@ -459,7 +478,7 @@ def resolve_saved_version_to_tag(saved_version):
 
             if resp.status_code == 200:
                 data = resp.json()
-                if not is_stable_cli_release(data):
+                if not is_stable_cli_release(data) or data.get("tag_name") != possible_tag:
                     continue
                 canonical_tag = data["tag_name"]
                 # 只有当解析出的 tag 与原值不同时才显示迁移消息
@@ -643,7 +662,11 @@ def main(argv=None):
         return 0
 
     # 读取本地保存的版本
-    saved_version = read_saved_version()
+    try:
+        saved_version = read_saved_version()
+    except RuntimeError as e:
+        print(f"⚠️  {e}")
+        return 1
 
     if saved_version is None:
         # 首次运行

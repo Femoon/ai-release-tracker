@@ -31,51 +31,55 @@ OPENCLAW_CHANGELOG_WITH_FIXES = """## 2026.8.1
 
 
 class TranslationGuardTests(unittest.TestCase):
-    def _run(self, checker, changelog, argv):
+    def _run(self, checker, changelog, argv, saved_version="0.0.1"):
         with patch.object(checker, "fetch_changelog", return_value=changelog), patch.object(
             checker, "translate_changelog", return_value=""
-        ), patch.object(checker, "save_version") as mock_save_version, patch.object(
+        ) as mock_translate, patch.object(checker, "save_version") as mock_save_version, patch.object(
             checker, "send_bilingual_notification"
         ) as mock_notify, patch.object(
-            checker, "read_saved_version", return_value="0.0.1"
+            checker, "read_saved_version", return_value=saved_version
         ), patch.object(
             sys, "argv", argv
         ):
             result = checker.main()
-        return result, mock_save_version, mock_notify
+        return result, mock_translate, mock_save_version, mock_notify
 
     def test_claude_code_new_version_stops_before_saving_version(self):
-        result, mock_save_version, mock_notify = self._run(
+        result, mock_translate, mock_save_version, mock_notify = self._run(
             claude_code_checker, CHANGELOG, ["checker.py"]
         )
 
         self.assertEqual(result, 1)
+        mock_translate.assert_called_once()
         mock_save_version.assert_not_called()
         mock_notify.assert_not_called()
 
     def test_claude_code_force_stops_before_notifying(self):
-        result, _mock_save_version, mock_notify = self._run(
+        result, mock_translate, _mock_save_version, mock_notify = self._run(
             claude_code_checker, CHANGELOG, ["checker.py", "--force"]
         )
 
         self.assertEqual(result, 1)
+        mock_translate.assert_called_once()
         mock_notify.assert_not_called()
 
     def test_openclaw_new_version_stops_before_saving_version(self):
-        result, mock_save_version, mock_notify = self._run(
-            openclaw_checker, OPENCLAW_CHANGELOG, ["checker.py"]
+        result, mock_translate, mock_save_version, mock_notify = self._run(
+            openclaw_checker, OPENCLAW_CHANGELOG, ["checker.py"], saved_version="2026.1.1"
         )
 
         self.assertEqual(result, 1)
+        mock_translate.assert_called_once()
         mock_save_version.assert_not_called()
         mock_notify.assert_not_called()
 
     def test_openclaw_force_stops_before_notifying(self):
-        result, _mock_save_version, mock_notify = self._run(
-            openclaw_checker, OPENCLAW_CHANGELOG, ["checker.py", "--force"]
+        result, mock_translate, _mock_save_version, mock_notify = self._run(
+            openclaw_checker, OPENCLAW_CHANGELOG, ["checker.py", "--force"], saved_version="2026.1.1"
         )
 
         self.assertEqual(result, 1)
+        mock_translate.assert_called_once()
         mock_notify.assert_not_called()
 
     def test_openclaw_displays_only_highlights_when_present(self):

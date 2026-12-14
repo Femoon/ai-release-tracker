@@ -115,17 +115,35 @@ def parse_specific_version(changelog_text, target_version):
     return content
 
 
-def read_saved_version():
-    """读取本地保存的版本号"""
-    if not os.path.exists(VERSION_FILE):
+def _parse_version_tuple(version_str):
+    """将 'X.Y.Z' 版本号解析为可比较的整数元组"""
+    match = re.fullmatch(r'(\d+)\.(\d+)\.(\d+)', (version_str or '').strip())
+    if not match:
         return None
+    return tuple(int(part) for part in match.groups())
 
+
+def _is_newer_version(remote, local):
+    """判断远程版本是否严格大于本地版本；任一版本号无法解析时 fail-closed 返回 None。"""
+    r = _parse_version_tuple(remote)
+    loc = _parse_version_tuple(local)
+    if r is None or loc is None:
+        return None
+    return r > loc
+
+
+def read_saved_version():
+    """读取本地保存的版本号；文件不存在返回 None，存在但不可读/为空时 fail-closed 抛错。"""
     try:
         with open(VERSION_FILE, 'r', encoding='utf-8') as f:
-            return f.read().strip()
-    except Exception as e:
-        print(f"读取本地版本文件失败: {e}")
+            value = f.read().strip()
+    except FileNotFoundError:
         return None
+    except OSError as e:
+        raise RuntimeError(f"读取本地版本文件失败: {e}") from e
+    if not value:
+        raise RuntimeError("本地版本文件为空，拒绝按首次运行覆盖基线")
+    return value
 
 
 def save_version(version):
@@ -229,7 +247,11 @@ def main(argv=None):
         return 0
 
     # 读取本地保存的版本
-    saved_version = read_saved_version()
+    try:
+        saved_version = read_saved_version()
+    except RuntimeError as e:
+        print(f"⚠️  {e}")
+        return 1
 
     if saved_version is None:
         # 首次运行
@@ -296,6 +318,14 @@ def main(argv=None):
 
         return 0
     else:
+        newer = _is_newer_version(latest_version, saved_version)
+        if newer is None:
+            print(f"⚠️  本地版本记录格式无效 '{saved_version}'，拒绝自动推送以避免重复或回退")
+            return 1
+        if not newer:
+            print(f"远程版本 {latest_version} 不高于本地记录 {saved_version}，跳过以避免旧版重推")
+            return 0
+
         if has_receipt(read_message_state(), latest_version):
             print("已找到发送回执，仅恢复版本记录")
             return 0 if save_version(latest_version) else 1

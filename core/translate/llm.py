@@ -12,6 +12,7 @@ import threading
 import time
 from contextlib import contextmanager
 
+from core.runtime import ShutdownRequested, is_shutting_down
 from core.translate import cache as translation_cache
 from core.translate.policy import (
     SEMANTIC_INSTRUCTION,
@@ -121,9 +122,13 @@ def _model_slot():
 
 def completion(*, model: str, api_key: str, **params):
     """调用 OpenAI 兼容的 Chat Completions 接口，LLM_BASE_URL 可切换端点。"""
+    if is_shutting_down():
+        raise ShutdownRequested("进程正在退出，取消新的 LLM 请求")
     params.setdefault("timeout", _llm_timeout())
     client = _client(_llm_base_url(), api_key)
     with _model_slot():
+        if is_shutting_down():
+            raise ShutdownRequested("进程正在退出，取消新的 LLM 请求")
         start = time.monotonic()
         try:
             response = client.chat.completions.create(model=_api_model_name(model), **params)
@@ -231,6 +236,8 @@ def _build_extra_body() -> dict:
 
 
 def _is_fatal_error(err: Exception) -> bool:
+    if isinstance(err, ShutdownRequested):
+        return True
     msg = str(err).lower()
     return any(kw in msg for kw in _FATAL_ERROR_KEYWORDS)
 
@@ -348,6 +355,10 @@ def translate_changelog(
 
     if not api_key:
         print("翻译配置未设置，跳过翻译")
+        return ""
+
+    if is_shutting_down():
+        print("进程正在退出，跳过翻译")
         return ""
 
     cached = translation_cache.get(content, model, kind=_TRANSLATION_CACHE_KIND)
@@ -526,6 +537,10 @@ def summarize_changelog(
 
     if not api_key:
         print("翻译配置未设置，跳过总结生成")
+        return ""
+
+    if is_shutting_down():
+        print("进程正在退出，跳过总结生成")
         return ""
 
     cached = translation_cache.get(content, model, kind=_SUMMARY_CACHE_KIND)

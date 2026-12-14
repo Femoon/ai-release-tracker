@@ -66,6 +66,27 @@ class CodexReleaseFilterTests(unittest.TestCase):
         raw = "ok\t\n\r\x00\x0b\x0c\x1f中文🚀\ufffe\uffffend"
         self.assertEqual(checker.sanitize_xml(raw), "ok\t\n\r中文🚀end")
 
+    @patch.object(checker.requests, 'get')
+    def test_api_rejects_mismatched_tag_and_missing_stability_booleans(self, get):
+        get.return_value = Mock(status_code=200, json=lambda: release('rust-v0.190.0'))
+        self.assertEqual(
+            checker.verify_release_via_api('rust-v0.200.0'),
+            (None, 'api_error_tag_mismatch'),
+        )
+        result = checker.parse_latest_stable_release(feed('rust-v0.200.0', 'rust-v0.199.0'))
+        self.assertIsNone(result[0])
+        self.assertIn('tag_mismatch', result[-1])
+
+        malformed = {'tag_name': 'rust-v0.200.0', 'name': '0.200.0', 'body': 'ok'}
+        get.return_value = Mock(status_code=200, json=lambda: malformed)
+        self.assertEqual(checker.verify_release_via_api('rust-v0.200.0'), (None, 'json_error'))
+        # Paginated fallback must fail closed when a CLI candidate lacks boolean stability fields,
+        # even if a lower valid stable release is also present.
+        get.return_value = Mock(status_code=200, json=lambda: [malformed, release('rust-v0.199.0')])
+        fallback_result = checker.fetch_latest_stable_release_via_api()
+        self.assertIsNone(fallback_result[0])
+        self.assertIn('invalid_release_metadata', fallback_result[-1])
+
     def test_tag_whitelist(self):
         for tag in ('python-v0.154.0', 'js-v0.154.0', 'rust-v0.154.0-alpha.1',
                     'rust-v0.154.0-beta', 'rust-v0.154.0-rc1', '0.154.0', '', None):

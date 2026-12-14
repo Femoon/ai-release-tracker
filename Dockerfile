@@ -24,5 +24,5 @@ RUN mkdir -p /app/output
 # 直接使用构建好的虚拟环境；uv run 每次启动都会先校验环境与锁文件，生产不需要
 ENV PATH="/app/.venv/bin:$PATH"
 HEALTHCHECK --interval=60s --timeout=5s --start-period=60s --retries=3 \
-  CMD python -c "import os, time; i=float(os.getenv('TRACKER_CHECK_INTERVAL') or 120); assert time.time() - float(open('/app/output/.heartbeat').read()) < max(i * 3, 600)"
+  CMD python -c "import main, sys; sys.exit(main.check_health())"
 CMD ["python", "-u", "main.py"]

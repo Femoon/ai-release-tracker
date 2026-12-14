@@ -68,26 +68,23 @@ def _is_beta_version(version_line):
 
 
 def _parse_version_tuple(version_str):
-    """将 'YYYY.M.D' 或 'YYYY.M.D-N' 版本号解析为可比较的元组"""
-    try:
-        if '-' in version_str:
-            base, suffix = version_str.split('-', 1)
-            patch = int(suffix)
-        else:
-            base = version_str
-            patch = 0
-        parts = base.split('.')
-        return (*tuple(int(p) for p in parts), patch)
-    except (ValueError, AttributeError):
+    """将 'YYYY.M.D' 或 'YYYY.M.D-N' 版本号严格解析为可比较的元组"""
+    match = re.fullmatch(
+        r"(\d{4})\.(\d{1,2})\.(\d{1,2})(?:-(\d+))?",
+        (version_str or "").strip(),
+    )
+    if not match:
         return None
+    year, month, day, patch = match.groups()
+    return (int(year), int(month), int(day), int(patch or 0))
 
 
 def _is_newer_version(remote, local):
-    """判断远程版本是否严格大于本地版本"""
+    """判断远程版本是否严格大于本地版本；任一版本号无法解析时 fail-closed 返回 None。"""
     r = _parse_version_tuple(remote)
     loc = _parse_version_tuple(local)
     if r is None or loc is None:
-        return True  # 解析失败时不阻断，保持原有行为
+        return None
     return r > loc
 
 
@@ -142,16 +139,17 @@ def parse_specific_version(changelog_text, target_version):
 
 
 def read_saved_version():
-    """读取本地保存的版本号"""
-    if not os.path.exists(VERSION_FILE):
-        return None
-
+    """读取本地保存的版本号；文件不存在返回 None，存在但不可读/为空时 fail-closed 抛错。"""
     try:
         with open(VERSION_FILE, 'r', encoding='utf-8') as f:
-            return f.read().strip()
-    except Exception as e:
-        print(f"读取本地版本文件失败: {e}")
+            value = f.read().strip()
+    except FileNotFoundError:
         return None
+    except OSError as e:
+        raise RuntimeError(f"读取本地版本文件失败: {e}") from e
+    if not value:
+        raise RuntimeError("本地版本文件为空，拒绝按首次运行覆盖基线")
+    return value
 
 
 def save_version(version):
@@ -256,7 +254,11 @@ def main(argv=None):
         return 0
 
     # 读取本地保存的版本
-    saved_version = read_saved_version()
+    try:
+        saved_version = read_saved_version()
+    except RuntimeError as e:
+        print(f"⚠️  {e}")
+        return 1
 
     if saved_version is None:
         # 首次运行
@@ -325,7 +327,11 @@ def main(argv=None):
         return 0
     else:
         # 版本不同，校验方向
-        if not _is_newer_version(latest_version, saved_version):
+        newer = _is_newer_version(latest_version, saved_version)
+        if newer is None:
+            print(f"⚠️  本地版本记录格式无效 '{saved_version}'，拒绝自动推送以避免重复或回退")
+            return 1
+        if not newer:
             print(f"远程版本 {latest_version} 不高于本地记录 {saved_version}，跳过")
             return 0
 

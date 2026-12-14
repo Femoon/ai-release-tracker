@@ -14,6 +14,7 @@ from html.parser import HTMLParser
 
 import requests
 
+from core.runtime import is_shutting_down
 from core.utils.http import http_get, http_post
 
 # Telegraph API 基础 URL
@@ -241,6 +242,10 @@ def create_page(
     if author_url:
         data["author_url"] = author_url
 
+    if is_shutting_down():
+        print("进程正在退出，取消新的 Telegraph 发布")
+        return {"success": False, "url": None, "path": None, "error": "SHUTTING_DOWN"}
+
     try:
         response = http_post(f"{TELEGRAPH_API}/createPage", data=data, timeout=30)
         result = response.json()
@@ -303,6 +308,10 @@ def edit_page(
         data["author_name"] = author_name
     if author_url is not None:
         data["author_url"] = author_url
+    if is_shutting_down():
+        print("进程正在退出，取消新的 Telegraph 编辑")
+        return {"success": False, "url": None, "path": path, "error": "SHUTTING_DOWN"}
+
     try:
         response = http_post(f"{TELEGRAPH_API}/editPage", data=data, timeout=30)
         response.raise_for_status()

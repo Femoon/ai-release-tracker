@@ -9,9 +9,12 @@ def is_stable_cli_tag(tag):
 
 
 def is_stable_cli_release(release):
-    return (is_stable_cli_tag(release.get("tag_name"))
-            and not release.get("draft", False)
-            and not release.get("prerelease", False))
+    return (
+        isinstance(release, dict)
+        and is_stable_cli_tag(release.get("tag_name"))
+        and release.get("draft") is False
+        and release.get("prerelease") is False
+    )
 
 
 def tag_from_release_url(url):
