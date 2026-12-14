@@ -10,7 +10,7 @@
 #   2. 持有与 cron 共用的 flock 锁，备份 .env 为 .env.bak-<时间戳>（权限 600），
 #      再原子替换该变量（不存在则追加）。其他变量原样保留。
 #
-# 不需要重新部署：cron 每轮执行 docker compose run 时都会重新读取 .env。
+# 若守护容器正在运行，更新后会平滑重建容器使其立即生效；不需要重新构建镜像。
 #
 # 用法：
 #   scripts/update_server_env.sh                    # 交互输入新的 LLM_API_KEY
@@ -112,10 +112,14 @@ trap - EXIT
 if [ "${#value}" -gt 8 ]; then tail_hint="…${value: -4}"; else tail_hint="${#value} 个字符"; fi
 echo "✓ 已更新 $env_file 中的 $var（$tail_hint）"
 echo "  备份: $backup"
+if [ -n "$(cd "$dir" && docker compose ps -q version-checker 2>/dev/null || true)" ]; then
+  (cd "$dir" && docker compose up -d --force-recreate --no-build version-checker)
+  echo "✓ 已重建守护容器使新配置生效"
+fi
 REMOTE
 
 encoded="$(printf '%s' "$remote_script" | base64 | tr -d '\n')"
 printf '%s\n' "$value" | ssh "$DEPLOY_HOST" \
   "bash -c \"\$(printf %s $encoded | base64 -d)\" update-env $var $DEPLOY_PATH $DEPLOY_LOCK"
 
-echo "下一轮 cron 会自动使用新值；不需要重新部署。"
+echo "配置已生效（若运行守护容器已自动重启，否则下一轮运行生效）。"

@@ -4,13 +4,15 @@
 将更新日志翻译成中文后推送到 Telegram 公开频道。Python >= 3.14，使用 uv 管理依赖。
 
 ```
-main.py              在 POSIX 上并行运行 4 个 checker 子进程，任一失败则非零退出；连续失败时发私聊告警
+main.py              单进程多线程并行运行 4 个 checker；支持默认单次模式（任一失败非零退出）
+                     与常驻守护模式（--daemon / --interval）；连续失败时发私聊告警
 core/
   notify/            telegram.py（双语消息、编辑）、telegraph.py（长文发布）
   translate/         llm.py（翻译与摘要）、policy.py（placeholder 保护与校验）、cache.py；
                      translation_flow_prototype.py 为对比翻译流程的原型脚本，会真实调用 LLM，生产代码不导入
   state/             message_state.py（已发送消息 ID、内容 hash、编辑次数）、failure_alert.py（连续失败告警）
-  utils/             clean.py（release body 清洗）、content.py（通知内容裁剪）、github.py（条件请求）
+  utils/             clean.py（release body 清洗）、content.py（通知内容裁剪）、github.py（条件请求与内存/磁盘缓存）、
+                     http.py（共享连接池）、markdown.py（线程局部懒加载 MarkdownIt）
 products/<name>/
   checker.py         定时检查最新版本并推送（生产入口）
   pusher.py          手动批量补推历史版本
@@ -26,7 +28,8 @@ output/              运行时状态与翻译缓存，不入库
 ```bash
 uv sync                                           # 安装依赖
 uv run python -m unittest discover -s tests       # 运行全部测试
-uv run python main.py                             # 检查所有产品
+uv run python main.py                             # 单次检查所有产品
+uv run python main.py --daemon --interval 120     # 常驻守护模式（默认每 120 秒轮询）
 
 uv run python products/<name>/checker.py          # 检查单个产品
 uv run python products/<name>/checker.py --force  # 强制推送最新版本，不更新记录
@@ -59,7 +62,7 @@ uv run python products/hermes/pusher.py --tag <tag> / --edit-tag <tag> / --edit-
 
 轮换服务器密钥用 `scripts/update_server_env.sh [VAR]`（在本机运行，目标读取自 `.deploy.env`，默认 `LLM_API_KEY`）：
 从 stdin 读取新值，`LLM_API_KEY` 先经 OpenRouter `/key` 校验，通过后持锁备份 `.env` 为 `.env.bak-<时间戳>`
-并只替换该变量。不需要重新部署，下一轮 cron 即生效。
+并只替换该变量；若守护容器正在运行则自动重建容器使其立即生效，无需重新构建镜像。
 
 ## 数据流
 
@@ -70,14 +73,15 @@ checker 流程：获取最新稳定版本 → 与 `output/<name>_latest_version.
 | 产品 | 数据源 | 稳定版判定 |
 |------|--------|-----------|
 | Claude Code | GitHub raw `CHANGELOG.md` | CHANGELOG 中最新的 `## x.y.z` |
-| Codex | Releases Atom feed，逐个用 Releases API 校验 | 仅 `rust-vX.Y.Z` 且非 draft/prerelease；按版本号而非发布顺序取最大 |
+| Codex | Releases Atom feed，按版本号降序用 Releases API 校验 | 仅 `rust-vX.Y.Z` 且非 draft/prerelease；确认最高稳定版后短路，更高版本出错则 fail-closed |
 | OpenClaw | Releases API；拆分的 `CHANGELOG/<version>.md` | 已发布、非 prerelease；内容标为 unreleased/beta 时拒绝 |
 | Hermes | Releases API（Atom 备用） | 稳定 CalVer tag |
 
-`main.py` 为本轮子进程创建临时目录（内部传递的 `_TRACKER_RUN_DIR`，无需外部配置），
-通过文件锁串行调用模型。长文摘要与 Telegraph 发布并行，完成后才发 Telegram。
-GitHub 响应缓存位于 `output/github_cache/`。304 只复用对应请求的响应正文，
-仍须独立校验每个版本及拆分日志，并检查待重试的通知。请求失败不能使用过期响应。
+`main.py` 在单进程内用线程池并发运行 4 个 checker，共享进程级 HTTP 连接池（`core/utils/http.py`）
+和内存+磁盘双层 ETag 缓存，并通过线程锁 + 文件锁（`_TRACKER_RUN_DIR`）串行调用模型。
+长文摘要与 Telegraph 发布并行，完成后才发 Telegram。
+GitHub 响应缓存位于 `output/github_cache/`（守护模式下常驻内存并通过 `stat` 校验外部变更）。
+304 只复用对应请求的响应正文，仍须独立校验每个版本及拆分日志，并检查待重试的通知。请求失败不能使用过期响应。
 手动单跑 checker 不使用此缓存。发送成功后先写消息回执，再写版本记录；
 若版本记录写入失败，下一轮遇到同一版本的有效回执时只恢复版本记录。
 
@@ -100,8 +104,8 @@ GitHub 响应缓存位于 `output/github_cache/`。304 只复用对应请求的�
 - **摘要不是发布前提。** 两次都失败时照常发布 Telegraph，发送标明
   "Summary unavailable / 暂无摘要"并附完整日志链接的降级通知。降级通知不会自动补摘要；
   需要补时原位编辑已有消息，不要重新推送。
-- **重量级依赖延迟导入。** 不要在模块顶层导入 `openai`；无新版本的检查轮次不应加载它。
-  生产机器较慢，顶层导入会让每轮检查多出数秒。
+- **重量级依赖延迟导入。** 不要在模块顶层导入 `openai`、`markdown_it`、`core.translate` 或 `core.notify`；
+  无新版本的检查轮次不应加载它们。生产机器较慢，顶层导入会显著拖慢冷启动。
 - **`output/` 不入库**，包括版本记录、推送状态和翻译缓存。
 - 测试使用 `unittest`，LLM 调用通过 `patch("core.translate.llm.completion")` mock。
 
@@ -121,6 +125,7 @@ GitHub 响应缓存位于 `output/github_cache/`。304 只复用对应请求的�
 | `TELEGRAPH_AUTHOR_NAME` / `TELEGRAPH_AUTHOR_URL` | Telegraph 文章署名 | 使用默认署名 |
 | `GH_TOKEN` | GitHub API 认证（Codex、OpenClaw、Hermes），速率上限 60 → 5,000 次/小时 | 匿名访问，易被限流 |
 | `ALERT_BOT_TOKEN` / `ALERT_CHAT_ID` | 失败告警的 bot 与**私聊** chat ID，不能填公开频道 | 只记录连续失败次数，不发送 |
+| `TRACKER_CHECK_INTERVAL` | 守护模式（`--daemon`）轮询间隔秒数，默认 `120`（最小 `15`） | 默认 120 秒 |
 
 `main.py` 每轮结束后调用 `core/state/failure_alert.py`：同一工具连续失败 `ALERT_THRESHOLD`（3）次
 才告警一次，恢复成功后发一条恢复通知；计数保存在 `output/failure_alert_state.json`。
@@ -137,11 +142,12 @@ GitHub 响应缓存位于 `output/github_cache/`。304 只复用对应请求的�
 
 - 生产主机、路径、日志位置等环境细节记录在 `AGENTS.local.md`（不入库）。若该文件存在，
   执行部署或排查生产问题前先阅读它。生产环境细节只写入该文件，不要写进本文件、docs 或提交信息。
-- 生产以 Docker 运行：宿主机 cron 每 30 分钟只执行 `docker compose run --rm version-checker`，
-  外层用 `flock` 防止重叠；镜像只在部署时构建。
+- 生产以 Docker 常驻守护容器运行：`docker compose up -d`（`command: python -u main.py --daemon`，
+  `restart: unless-stopped`，配合 `output/.heartbeat` 健康检查与 `json-file` 日志轮转）；
   状态通过 `./output:/app/output` 持久化，配置来自服务器上的 `.env`。
-- 部署使用 `scripts/deploy.sh`：运行测试 → rsync 同步代码 → 重建镜像并验证导入 → 清理旧镜像，
-  构建缓存保留最近使用的 3GB。
+  若从旧的宿主机 cron 迁移，启用守护容器后需停用原 cron 任务避免重复执行。
+- 部署使用 `scripts/deploy.sh`：运行测试 → rsync 同步代码 → 重建镜像并验证导入 → 重建并启动守护容器 →
+  清理旧镜像，构建缓存保留最近使用的 3GB。
 - 基础镜像 `python` 与 `uv` 固定到具体版本；升级时修改 `Dockerfile` 并重新部署。
   目标读取自 `.deploy.env`（不入库，参考 `.deploy.env.example`）。可先用 `--dry-run` 核对同步列表，
   `--skip-tests` 跳过测试。同步和重建都持有与 cron 共用的 `flock` 锁（`DEPLOY_LOCK`，最多等待 900 秒），

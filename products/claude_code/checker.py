@@ -18,8 +18,6 @@ load_dotenv()
 # 添加项目根目录到路径
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from core.utils.github import github_get
-from core.notify.telegram import edit_bilingual_notification, send_bilingual_notification
-from core.translate import translate_changelog
 from core.utils.content import limit_notification_content
 from core.atomic import atomic_write
 from core.state.message_state import has_receipt, record_delivery
@@ -30,6 +28,21 @@ from core.state import (
     clear_message_state as _clear_message_state,
     is_edit_locked,
 )
+
+
+def translate_changelog(*args, **kwargs):
+    from core.translate.llm import translate_changelog as _impl
+    return _impl(*args, **kwargs)
+
+
+def send_bilingual_notification(*args, **kwargs):
+    from core.notify.telegram import send_bilingual_notification as _impl
+    return _impl(*args, **kwargs)
+
+
+def edit_bilingual_notification(*args, **kwargs):
+    from core.notify.telegram import edit_bilingual_notification as _impl
+    return _impl(*args, **kwargs)
 
 # 配置
 CHANGELOG_URL = "https://raw.githubusercontent.com/anthropics/claude-code/refs/heads/main/CHANGELOG.md"
@@ -137,13 +150,13 @@ def clear_message_state():
     return _clear_message_state(MESSAGE_STATE_FILE)
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description="Claude Code 版本更新检查脚本")
     parser.add_argument("-f", "--force", action="store_true",
                        help="强制推送版本（跳过版本比对，不更新记录）")
     parser.add_argument("-V", "--target-version", type=str, default=None,
                        help="指定推送的版本号（需配合 --force 使用，如 --force -V 2.1.49）")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     if args.target_version is not None and not args.force:
         print("错误: --target-version 需配合 --force 使用")

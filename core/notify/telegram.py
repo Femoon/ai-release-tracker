@@ -8,6 +8,8 @@ import os
 import re
 import requests
 
+from core.utils.http import http_post
+
 
 def _safe_request_error(error: Exception, bot_token: str = "") -> str:
     """Render network errors without leaking Telegram credentials in URLs."""
@@ -207,7 +209,7 @@ def send_telegram_message(message: str, bot_token: str = None, chat_id: str = No
     }
 
     try:
-        response = requests.post(url, json=data, timeout=10)
+        response = http_post(url, json=data, timeout=10)
         response.raise_for_status()
         result = response.json()
         message_id = result.get("result", {}).get("message_id")
@@ -261,7 +263,7 @@ def edit_telegram_message(
     }
 
     try:
-        response = requests.post(url, json=data, timeout=10)
+        response = http_post(url, json=data, timeout=10)
         # 先检查响应内容，处理 Telegram API 特定错误
         result = response.json()
         if not result.get("ok"):

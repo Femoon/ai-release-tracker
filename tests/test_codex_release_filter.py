@@ -28,11 +28,27 @@ class CodexReleaseFilterTests(unittest.TestCase):
         verify.side_effect = lambda tag: (release(tag), 'stable')
         result = checker.parse_latest_stable_release(feed('rust-v0.153.1', 'rust-v0.155.0', 'rust-v0.154.0'))
         self.assertEqual(result[0], 'rust-v0.155.0')
+        # Highest candidate is verified first and short-circuits lower tags.
+        self.assertEqual(verify.call_count, 1)
+        verify.assert_called_once_with('rust-v0.155.0')
+
+    @patch.object(checker, "verify_release_via_api")
+    def test_highest_candidate_error_fails_closed_without_querying_lower(self, verify):
+        verify.return_value = (None, "network_error")
+        result = checker.parse_latest_stable_release(
+            feed("rust-v0.154.0", "rust-v0.154.0", "rust-v0.155.0")
+        )
+        self.assertEqual(verify.call_count, 1)
+        verify.assert_called_once_with("rust-v0.155.0")
+        self.assertIsNone(result[0])
+        self.assertIn("network_error", result[-1])
 
     @patch.object(checker, "verify_release_via_api")
     def test_parallel_verification_deduplicates_and_fails_closed(self, verify):
         barrier = threading.Barrier(2, timeout=5)
         def check(tag):
+            if tag == "rust-v0.156.0":
+                return None, "tag_only"
             barrier.wait()
             if tag == "rust-v0.155.0":
                 return None, "network_error"
@@ -40,11 +56,15 @@ class CodexReleaseFilterTests(unittest.TestCase):
 
         verify.side_effect = check
         result = checker.parse_latest_stable_release(
-            feed("rust-v0.154.0", "rust-v0.154.0", "rust-v0.155.0")
+            feed("rust-v0.154.0", "rust-v0.154.0", "rust-v0.155.0", "rust-v0.156.0")
         )
-        self.assertEqual(verify.call_count, 2)
+        self.assertEqual(verify.call_count, 3)
         self.assertIsNone(result[0])
         self.assertIn("network_error", result[-1])
+
+    def test_sanitize_xml_removes_invalid_chars_and_preserves_valid_unicode(self):
+        raw = "ok\t\n\r\x00\x0b\x0c\x1f中文🚀\ufffe\uffffend"
+        self.assertEqual(checker.sanitize_xml(raw), "ok\t\n\r中文🚀end")
 
     def test_tag_whitelist(self):
         for tag in ('python-v0.154.0', 'js-v0.154.0', 'rust-v0.154.0-alpha.1',

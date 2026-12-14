@@ -8,6 +8,7 @@ import functools
 import json
 import os
 import re
+import threading
 import time
 from contextlib import contextmanager
 
@@ -99,19 +100,23 @@ def _client(base_url: str, api_key: str):
     return OpenAI(base_url=base_url, api_key=api_key, max_retries=0)
 
 
+_MODEL_THREAD_LOCK = threading.Lock()
+
+
 @contextmanager
 def _model_slot():
-    """Serialize provider requests across this run's checker processes."""
-    run_dir = os.getenv("_TRACKER_RUN_DIR")
-    if not run_dir or os.name != "posix":
-        yield
-        return
+    """Serialize provider requests across threads and processes in this run."""
+    with _MODEL_THREAD_LOCK:
+        run_dir = os.getenv("_TRACKER_RUN_DIR")
+        if not run_dir or os.name != "posix":
+            yield
+            return
 
-    import fcntl
+        import fcntl
 
-    with open(os.path.join(run_dir, "model.lock"), "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        yield
+        with open(os.path.join(run_dir, "model.lock"), "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
 
 
 def completion(*, model: str, api_key: str, **params):
@@ -232,10 +237,10 @@ def _is_fatal_error(err: Exception) -> bool:
 
 def _chinese_ratio(translated: str) -> float:
     """只统计 Markdown 正文，保留链接文字，排除链接目标和代码。"""
-    from markdown_it import MarkdownIt
+    from core.utils.markdown import get_markdown
 
     parts = []
-    for block in MarkdownIt().parse(translated):
+    for block in get_markdown().parse(translated):
         if block.type != "inline":
             continue
         for token in block.children or []:

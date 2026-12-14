@@ -14,6 +14,8 @@ from html.parser import HTMLParser
 
 import requests
 
+from core.utils.http import http_get, http_post
+
 # Telegraph API 基础 URL
 TELEGRAPH_API = "https://api.telegra.ph"
 
@@ -240,7 +242,7 @@ def create_page(
         data["author_url"] = author_url
 
     try:
-        response = requests.post(f"{TELEGRAPH_API}/createPage", data=data, timeout=30)
+        response = http_post(f"{TELEGRAPH_API}/createPage", data=data, timeout=30)
         result = response.json()
 
         if result.get("ok"):
@@ -267,7 +269,7 @@ def get_page(path: str, access_token: str | None = None) -> dict:
     if access_token:
         params["access_token"] = access_token
     try:
-        response = requests.get(f"{TELEGRAPH_API}/getPage", params=params, timeout=30)
+        response = http_get(f"{TELEGRAPH_API}/getPage", params=params, timeout=30)
         response.raise_for_status()
         result = response.json()
         if result.get("ok"):
@@ -302,7 +304,7 @@ def edit_page(
     if author_url is not None:
         data["author_url"] = author_url
     try:
-        response = requests.post(f"{TELEGRAPH_API}/editPage", data=data, timeout=30)
+        response = http_post(f"{TELEGRAPH_API}/editPage", data=data, timeout=30)
         response.raise_for_status()
         result = response.json()
         if result.get("ok"):

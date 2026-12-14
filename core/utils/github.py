@@ -1,19 +1,91 @@
 """Conditional GETs for public release sources. Never use stale data on failure."""
 
+from collections import OrderedDict
 import hashlib
 import json
 import os
 import re
+import threading
 import time
 from pathlib import Path
 
 import requests
 
 from core.atomic import atomic_write
+from core.utils.http import http_get
 
 CACHE_DIR = Path(__file__).resolve().parents[2] / "output" / "github_cache"
 
 MAX_CACHE_BYTES = 64 * 1024 * 1024
+
+_MEM_LOCK = threading.Lock()
+# Maps (cache_dir, digest) -> (mtime_ns, size, etag, last_modified, encoding, body)
+_MEM_CACHE: OrderedDict[tuple[str, str], tuple[int, int, str | None, str | None, str | None, bytes]] = OrderedDict()
+_MEM_BYTES = 0
+
+
+def clear_memory_cache() -> None:
+    """Clear the in-process ETag/body cache."""
+    global _MEM_BYTES
+    with _MEM_LOCK:
+        _MEM_CACHE.clear()
+        _MEM_BYTES = 0
+
+
+def _mem_get(path: Path) -> tuple[str | None, str | None, str | None, bytes] | None:
+    cache_key = (str(path.parent), path.name)
+    with _MEM_LOCK:
+        entry = _MEM_CACHE.get(cache_key)
+    if entry is None:
+        return None
+    cached_mtime, cached_size, etag, last_modified, encoding, body = entry
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        _mem_delete(path)
+        return None
+    if stat.st_mtime_ns != cached_mtime or stat.st_size != cached_size:
+        _mem_delete(path)
+        return None
+    with _MEM_LOCK:
+        if cache_key in _MEM_CACHE:
+            _MEM_CACHE.move_to_end(cache_key)
+    return etag, last_modified, encoding, body
+
+
+def _mem_put(
+    path: Path,
+    etag: str | None,
+    last_modified: str | None,
+    encoding: str | None,
+    body: bytes,
+) -> None:
+    global _MEM_BYTES
+    if len(body) >= MAX_CACHE_BYTES:
+        return
+    try:
+        stat = path.stat()
+    except OSError:
+        return
+    cache_key = (str(path.parent), path.name)
+    with _MEM_LOCK:
+        old = _MEM_CACHE.pop(cache_key, None)
+        if old is not None:
+            _MEM_BYTES -= len(old[5])
+        _MEM_CACHE[cache_key] = (stat.st_mtime_ns, stat.st_size, etag, last_modified, encoding, body)
+        _MEM_BYTES += len(body)
+        while _MEM_BYTES > MAX_CACHE_BYTES and _MEM_CACHE:
+            _, evicted = _MEM_CACHE.popitem(last=False)
+            _MEM_BYTES -= len(evicted[5])
+
+
+def _mem_delete(path: Path) -> None:
+    global _MEM_BYTES
+    cache_key = (str(path.parent), path.name)
+    with _MEM_LOCK:
+        old = _MEM_CACHE.pop(cache_key, None)
+        if old is not None:
+            _MEM_BYTES -= len(old[5])
 
 
 def _trim_cache():
@@ -31,20 +103,30 @@ def _trim_cache():
     if total > MAX_CACHE_BYTES:
         for _, path, size in sorted(entries):
             path.unlink(missing_ok=True)
+            _mem_delete(path)
             total -= size
             if total <= MAX_CACHE_BYTES:
                 break
 
 
-def _load(path):
+def _load(path: Path):
+    mem_hit = _mem_get(path)
+    if mem_hit is not None:
+        return mem_hit
     try:
         # Bind the validator and the original response bytes together.
         checksum, data = path.read_bytes().split(b"\n", 1)
         if hashlib.sha256(data).hexdigest().encode() != checksum:
             return None
         meta, body = data.split(b"\n", 1)
-        etag, encoding = json.loads(meta)
-        return etag, encoding, body
+        parsed = json.loads(meta)
+        if len(parsed) == 2:
+            etag, encoding = parsed
+            last_modified = None
+        else:
+            etag, encoding, last_modified = parsed
+        _mem_put(path, etag, last_modified, encoding, body)
+        return etag, last_modified, encoding, body
     except FileNotFoundError:
         return None
     except (OSError, ValueError, TypeError):
@@ -52,10 +134,10 @@ def _load(path):
         return None
 
 
-def github_get(url, **kwargs):
+def github_get(url, *, prefer_last_modified: bool = False, **kwargs):
     # Only scheduled workers share the cache. Manual runs always fetch fresh data.
     if not os.getenv("_TRACKER_RUN_DIR"):
-        return requests.get(url, **kwargs)
+        return http_get(url, **kwargs)
 
     headers = dict(kwargs.get("headers", {}))
     # Include pagination, representation and authentication scope in the key.
@@ -64,12 +146,20 @@ def github_get(url, **kwargs):
     path = CACHE_DIR / hashlib.sha256(key.encode()).hexdigest()
     cached = _load(path)
     if cached:
-        headers["If-None-Match"] = cached[0]
-        kwargs["headers"] = headers
+        cached_etag, cached_last_modified, _, _ = cached
+        if prefer_last_modified and cached_last_modified:
+            headers["If-Modified-Since"] = cached_last_modified
+            kwargs["headers"] = headers
+        elif cached_etag:
+            headers["If-None-Match"] = cached_etag
+            kwargs["headers"] = headers
+        elif cached_last_modified:
+            headers["If-Modified-Since"] = cached_last_modified
+            kwargs["headers"] = headers
 
     start = time.monotonic()
     try:
-        response = requests.get(url, **kwargs)
+        response = http_get(url, **kwargs)
     except requests.RequestException as exc:
         print(f"GitHub {type(exc).__name__} elapsed={time.monotonic()-start:.3f}s")
         raise
@@ -82,20 +172,23 @@ def github_get(url, **kwargs):
         # retries (including failed deliveries) run on the original body.
         response.status_code = 200
         response.reason = "OK"
-        response.encoding = cached[1]
-        response._content = cached[2]
+        response.encoding = cached[2]
+        response._content = cached[3]
     elif status == 200:
         etag = response.headers.get("ETag")
+        last_modified = response.headers.get("Last-Modified")
         try:
             cacheable = "no-store" not in response.headers.get("Cache-Control", "").lower()
-            if etag and cacheable and 0 < len(response.content) < MAX_CACHE_BYTES:
-                meta = json.dumps([etag, response.encoding]).encode()
+            if (etag or last_modified) and cacheable and 0 < len(response.content) < MAX_CACHE_BYTES:
+                meta = json.dumps([etag, response.encoding, last_modified]).encode()
                 data = meta + b"\n" + response.content
                 checksum = hashlib.sha256(data).hexdigest().encode()
                 atomic_write(path, checksum + b"\n" + data, durable=False)
+                _mem_put(path, etag, last_modified, response.encoding, response.content)
                 _trim_cache()
             elif cached:
                 path.unlink(missing_ok=True)
+                _mem_delete(path)
         except OSError as exc:
             print(f"GitHub 缓存更新失败，继续使用本次响应: {exc}")
     return response

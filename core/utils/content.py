@@ -1,10 +1,9 @@
 """Bound notification input without splitting Markdown blocks."""
 
-from markdown_it import MarkdownIt
+from core.utils.markdown import get_markdown
 
 
 MAX_NOTIFICATION_CHARS = 8000
-_MARKDOWN = MarkdownIt()
 
 
 def limit_notification_content(content: str, source_url: str = "", limit: int = MAX_NOTIFICATION_CHARS) -> str:
@@ -26,7 +25,7 @@ def limit_notification_content(content: str, source_url: str = "", limit: int = 
     # Top-level blocks and individual top-level list items are atomic. Nested
     # lists, continuation paragraphs and fences remain attached to their item.
     boundaries = {0}
-    for token in _MARKDOWN.parse(content):
+    for token in get_markdown().parse(content):
         if token.map and (
             (token.level == 0 and token.type not in ("bullet_list_open", "ordered_list_open"))
             or (token.type == "list_item_open" and token.level == 1)

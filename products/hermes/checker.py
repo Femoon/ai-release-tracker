@@ -18,7 +18,6 @@ load_dotenv()
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 from core.utils.github import github_get
-from core.notify.telegram import edit_bilingual_notification, send_bilingual_notification
 from core.atomic import atomic_write
 from core.state.message_state import has_receipt, record_delivery
 from core.state import (
@@ -27,8 +26,22 @@ from core.state import (
     read_message_state as _read_message_state,
     save_message_state as _save_message_state,
 )
-from core.translate import translate_changelog
 from products.hermes.content import notification_content_kind, select_notification_content
+
+
+def translate_changelog(*args, **kwargs):
+    from core.translate.llm import translate_changelog as _impl
+    return _impl(*args, **kwargs)
+
+
+def send_bilingual_notification(*args, **kwargs):
+    from core.notify.telegram import send_bilingual_notification as _impl
+    return _impl(*args, **kwargs)
+
+
+def edit_bilingual_notification(*args, **kwargs):
+    from core.notify.telegram import edit_bilingual_notification as _impl
+    return _impl(*args, **kwargs)
 
 
 RELEASES_API_URL = "https://api.github.com/repos/NousResearch/hermes-agent/releases"
@@ -335,10 +348,10 @@ def maybe_edit_latest_release(release):
     )
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description="Hermes Agent 版本更新检查脚本")
     parser.add_argument("-f", "--force", action="store_true", help="强制推送最新版本，不更新版本记录")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     print("正在检查 Hermes Agent 更新...")
     print("-" * 50)

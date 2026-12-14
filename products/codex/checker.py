@@ -19,9 +19,6 @@ load_dotenv()
 # 添加项目根目录到路径
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from core.utils.github import github_get
-from core.notify.telegram import send_bilingual_notification, edit_bilingual_notification
-from core.notify.telegraph import _strip_changelog_section
-from core.translate import translate_changelog
 from products.codex.releases import is_stable_cli_tag, is_stable_cli_release, tag_from_release_url
 from core.utils import clean_release_body
 from core.utils.content import limit_notification_content
@@ -34,6 +31,26 @@ from core.state import (
     clear_message_state as _clear_message_state,
     is_edit_locked,
 )
+
+
+def translate_changelog(*args, **kwargs):
+    from core.translate.llm import translate_changelog as _impl
+    return _impl(*args, **kwargs)
+
+
+def send_bilingual_notification(*args, **kwargs):
+    from core.notify.telegram import send_bilingual_notification as _impl
+    return _impl(*args, **kwargs)
+
+
+def edit_bilingual_notification(*args, **kwargs):
+    from core.notify.telegram import edit_bilingual_notification as _impl
+    return _impl(*args, **kwargs)
+
+
+def _strip_changelog_section(*args, **kwargs):
+    from core.notify.telegraph import _strip_changelog_section as _impl
+    return _impl(*args, **kwargs)
 
 # 配置
 RELEASES_ATOM_URL = "https://github.com/openai/codex/releases.atom"
@@ -89,7 +106,14 @@ def verify_release_via_api(tag_name):
     api_url = GITHUB_RELEASE_BY_TAG_URL.format(tag=tag_name)
 
     try:
-        resp = github_get(api_url, headers=github_headers(), timeout=10)
+        # Binary asset download counts churn ETag every second; Last-Modified
+        # still changes on release edits while allowing 304 reuse in between.
+        resp = github_get(
+            api_url,
+            headers=github_headers(),
+            timeout=10,
+            prefer_last_modified=True,
+        )
     except requests.RequestException as e:
         print(f"  [验证失败] 网络错误: {e}")
         return None, "network_error"
@@ -127,26 +151,18 @@ def verify_release_via_api(tag_name):
     return data, "stable"
 
 
+# XML 1.0 非法字符正则（排除 #x9 | #xA | #xD | [#x20-#xD7FF] | [#xE000-#xFFFD] | [#x10000-#x10FFFF]）
+_INVALID_XML_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
+
+
 def sanitize_xml(xml_text):
     """清理 XML 中的非法字符
 
     XML 1.0 只允许以下字符:
     #x9 | #xA | #xD | [#x20-#xD7FF] | [#xE000-#xFFFD] | [#x10000-#x10FFFF]
     """
-    def is_valid_xml_char(char):
-        code = ord(char)
-        return (
-            code == 0x9 or
-            code == 0xA or
-            code == 0xD or
-            (0x20 <= code <= 0xD7FF) or
-            (0xE000 <= code <= 0xFFFD) or
-            (0x10000 <= code <= 0x10FFFF)
-        )
-
-    cleaned = ''.join(c for c in xml_text if is_valid_xml_char(c))
-    if len(cleaned) != len(xml_text):
-        removed_count = len(xml_text) - len(cleaned)
+    cleaned, removed_count = _INVALID_XML_CHAR_RE.subn("", xml_text)
+    if removed_count:
         print(f"  [清理] 移除了 {removed_count} 个非法 XML 字符")
     return cleaned
 
@@ -202,20 +218,42 @@ def parse_latest_stable_release(feed_xml):
         candidates.setdefault(tag_name_from_url, (title, link))
 
     if candidates:
-        from concurrent.futures import ThreadPoolExecutor
+        # 按语义版本号降序校验：最高候选一旦确认为稳定版（且更高版本无错误），
+        # 即可直接返回，无需继续请求低版本或永久 404 的 tag_only 条目。
+        ordered_tags = sorted(candidates, key=_cli_version_tuple, reverse=True)
+        ordered_candidates = {tag: candidates[tag] for tag in ordered_tags}
 
-        # 按 feed 顺序消费结果。限制在途查询，任一 API 错误仍阻止推送。
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            checks = pool.map(verify_release_via_api, candidates, buffersize=4)
-            result = _select_verified_release(candidates, checks)
+        first_tag = ordered_tags[0]
+        first_check = verify_release_via_api(first_tag)
+        result = _select_verified_release(
+            {first_tag: ordered_candidates[first_tag]},
+            [first_check],
+            short_circuit=True,
+        )
         if result:
             return result
+
+        remaining_tags = ordered_tags[1:]
+        if remaining_tags:
+            from concurrent.futures import ThreadPoolExecutor
+
+            batch_size = 4
+            with ThreadPoolExecutor(max_workers=batch_size) as pool:
+                for start in range(0, len(remaining_tags), batch_size):
+                    batch_tags = remaining_tags[start : start + batch_size]
+                    batch_candidates = {tag: ordered_candidates[tag] for tag in batch_tags}
+                    checks = list(pool.map(verify_release_via_api, batch_tags))
+                    result = _select_verified_release(
+                        batch_candidates, checks, short_circuit=True
+                    )
+                    if result:
+                        return result
 
     print("  [备用] Atom 中没有稳定 CLI release，分页查询 GitHub Releases API")
     return fetch_latest_stable_release_via_api()
 
 
-def _select_verified_release(candidates, checks):
+def _select_verified_release(candidates, checks, *, short_circuit=False):
     api_errors = []
     found_stable = None
     for (tag_name_from_url, (title, link)), (release_data, status) in zip(
@@ -239,6 +277,10 @@ def _select_verified_release(candidates, checks):
             }.get(status, status)
             print(f"  [警告] {title} ({error_msg})")
             api_errors.append(f"{title}: {status}")
+            if short_circuit:
+                error_summary = "; ".join(api_errors[:3])
+                print(f"  [错误汇总] 检测到 API 错误: {error_summary}")
+                return None, None, None, None, f"api_errors: {error_summary}"
             continue
 
         # 其他 API 错误码（如 422）- 也视为致命错误
@@ -252,9 +294,17 @@ def _select_verified_release(candidates, checks):
             canonical_tag = release_data.get("tag_name", tag_name_from_url)
             print(f"  [确认] 这是一个稳定版本 ✓ (规范 tag: {canonical_tag})")
 
-            # 记录找到的稳定版本，但不立即返回（需要检查是否有 API 错误）
+            # 记录找到的稳定版本，但不立即返回（非降序模式下需要检查是否有 API 错误）
             if found_stable is None or _cli_version_tuple(canonical_tag) > _cli_version_tuple(found_stable[0]):
                 found_stable = (canonical_tag, title, release_data.get("body") or "", link)
+
+            if (
+                short_circuit
+                and not api_errors
+                and _cli_version_tuple(canonical_tag) >= _cli_version_tuple(tag_name_from_url)
+            ):
+                tag, title, body, link = found_stable
+                return tag, title, clean_release_body(body), link, None
 
             # Backports can precede the current CLI release in the feed too.
             continue
@@ -447,13 +497,13 @@ def resolve_saved_version_to_tag(saved_version):
     return saved_version, False, None
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description="OpenAI Codex 版本更新检查脚本")
     parser.add_argument("-f", "--force", action="store_true",
                        help="强制推送最新版本（跳过版本比对，不更新记录）")
     parser.add_argument("-V", "--target-version", type=str, default=None,
                        help="指定推送的版本号（需配合 --force 使用，如 --force -V 0.149.0）")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     if args.target_version is not None and not args.force:
         print("错误: --target-version 需配合 --force 使用")

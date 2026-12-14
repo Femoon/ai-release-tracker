@@ -2,8 +2,6 @@
 
 import re
 
-from core.notify.telegraph import _strip_changelog_section
-
 
 _HIGHLIGHTS_PATTERN = re.compile(
     r"(?ms)^##\s+[^\n]*Highlights\s*$\n(?P<body>.*?)(?=^##\s+|\Z)",
@@ -208,6 +206,8 @@ def select_notification_content(body: str) -> str:
     content = body
     if highlights:
         content = f"{body[:highlights.start()]}{body[highlights.end():]}"
+    from core.notify.telegraph import _strip_changelog_section
+
     content = _strip_changelog_section(content)
     content = _strip_release_header(_strip_release_metadata(content))
     content = "\n\n".join(part for part in (actions, content) if part)

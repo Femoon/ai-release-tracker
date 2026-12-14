@@ -5,10 +5,8 @@ Release body 清理工具函数
 """
 
 import re
-from markdown_it import MarkdownIt
 
-
-_MARKDOWN = MarkdownIt()
+from core.utils.markdown import get_markdown
 
 
 def _protect_literals(body: str) -> tuple[str, dict[str, str]]:
@@ -23,7 +21,7 @@ def _protect_literals(body: str) -> tuple[str, dict[str, str]]:
         return token
 
     lines = body.splitlines(keepends=True)
-    spans = sorted({tuple(token.map) for token in _MARKDOWN.parse(body)
+    spans = sorted({tuple(token.map) for token in get_markdown().parse(body)
                     if token.type in ("fence", "code_block") and token.map}, reverse=True)
     for start, end in spans:
         value = "".join(lines[start:end])

@@ -56,9 +56,10 @@ def report(results: dict[str, bool], state_file: str) -> None:
         state_file: 状态文件路径（位于持久化的 output/ 下）
     """
     state = _read_state(state_file)
+    before = json.dumps(state, sort_keys=True)
 
     for name, ok in results.items():
-        entry = state.get(name) or {"consecutive_failures": 0, "alerted": False}
+        entry = dict(state.get(name) or {"consecutive_failures": 0, "alerted": False})
 
         if ok:
             if entry.get("alerted") and _send(f"✅ AI Release Tracker：{name} 检查已恢复"):
@@ -76,4 +77,6 @@ def report(results: dict[str, bool], state_file: str) -> None:
 
         state[name] = entry
 
-    _save_state(state_file, state)
+    after = json.dumps(state, sort_keys=True)
+    if after != before or not os.path.exists(state_file):
+        _save_state(state_file, state)

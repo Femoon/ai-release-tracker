@@ -2,9 +2,8 @@
 
 import re
 
-from markdown_it import MarkdownIt
-
 from core.utils.content import limit_notification_content
+from core.utils.markdown import get_markdown
 from products.openclaw.source import release_url
 
 SOURCE_URL = "https://github.com/openclaw/openclaw/blob/main/CHANGELOG.md"
@@ -34,7 +33,7 @@ def _important_blocks(content: str) -> list[str]:
     important_depth = None
     previous_end = None
     pending_heading_start = None
-    for token in MarkdownIt().parse(content):
+    for token in get_markdown().parse(content):
         if not token.map:
             continue
         if token.type == "heading_open" and token.level == 0:

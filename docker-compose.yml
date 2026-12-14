@@ -3,6 +3,7 @@ services:
     build: .
     image: ai-release-tracker:latest
     container_name: ai-release-tracker
+    command: ["python", "-u", "main.py", "--daemon"]
     environment:
       - CLAUDE_CODE_BOT_TOKEN=${CLAUDE_CODE_BOT_TOKEN:-}
       - CLAUDE_CODE_CHAT_ID=${CLAUDE_CODE_CHAT_ID:-}
@@ -20,8 +21,17 @@ services:
       - LLM_BASE_URL=${LLM_BASE_URL:-}
       - GH_TOKEN=${GH_TOKEN:-}
       - TELEGRAPH_ACCESS_TOKEN=${TELEGRAPH_ACCESS_TOKEN:-}
+      - TELEGRAPH_AUTHOR_NAME=${TELEGRAPH_AUTHOR_NAME:-}
+      - TELEGRAPH_AUTHOR_URL=${TELEGRAPH_AUTHOR_URL:-}
       - ALERT_BOT_TOKEN=${ALERT_BOT_TOKEN:-}
       - ALERT_CHAT_ID=${ALERT_CHAT_ID:-}
+      - TRACKER_CHECK_INTERVAL=${TRACKER_CHECK_INTERVAL:-120}
     volumes:
       - ./output:/app/output
-    restart: "no"
+    restart: unless-stopped
+    stop_grace_period: 30s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "5"
