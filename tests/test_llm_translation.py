@@ -24,7 +24,37 @@ def response(content, finish_reason="stop"):
     )
 
 
+class ChineseRatioTests(unittest.TestCase):
+    def test_visible_link_text_counts_but_urls_and_code_do_not(self):
+        url = "https://example.org/" + "a" * 500
+        text = (
+            f"- [修复]({url}) `long.command` <{url}> {url}\n\n"
+            "```python\nprint('hello')\n```\n\n"
+            "~~~\nexample\n~~~\n\n    indented code"
+        )
+        self.assertEqual(llm._chinese_ratio(text), 1.0)
+
+    def test_no_chinese_prose_cannot_pass(self):
+        for text in ("", "`中文`", "```\n中文\n```", "https://example.org/中文",
+                     "English only [link](https://example.org/中文) `中文`"):
+            with self.subTest(text=text):
+                self.assertEqual(llm._chinese_ratio(text), 0.0)
+
+    def test_threshold_uses_visible_prose(self):
+        self.assertEqual(llm._chinese_ratio("新" + "a" * 19), llm.MIN_CHINESE_RATIO)
+        self.assertLess(llm._chinese_ratio("新" + "a" * 20), llm.MIN_CHINESE_RATIO)
+
+
 class TranslateChangelogTests(unittest.TestCase):
+    @patch("core.translate.llm.translation_cache.set")
+    @patch("core.translate.llm.translation_cache.get", return_value=None)
+    @patch("core.translate.llm.completion")
+    def test_english_echo_with_chinese_code_is_rejected(self, completion, _get, save):
+        source = "- Fixed the label in `print('更新完成')`."
+        completion.return_value = response(protect(source).protected)
+        self.assertEqual(translate_changelog(source, MODEL, API_KEY), "")
+        save.assert_not_called()
+
     def setUp(self):
         self.source = "## 1.2.3\n\n- Added Agent support in `config.toml`."
         document = protect(self.source)

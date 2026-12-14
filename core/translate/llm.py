@@ -209,31 +209,20 @@ def _is_fatal_error(err: Exception) -> bool:
     return any(kw in msg for kw in _FATAL_ERROR_KEYWORDS)
 
 
-def _count_chinese_chars(text: str) -> int:
-    """统计中文字符数量"""
-    chinese_pattern = re.compile(r'[\u4e00-\u9fff]')
-    return len(chinese_pattern.findall(text))
+def _chinese_ratio(translated: str) -> float:
+    """只统计 Markdown 正文，保留链接文字，排除链接目标和代码。"""
+    from markdown_it import MarkdownIt
 
-
-def _check_translation_quality(translated: str) -> bool:
-    """
-    检查翻译质量
-
-    Returns:
-        bool: True 表示翻译有效，False 表示翻译失败（返回了英文原文）
-    """
-    if not translated:
-        return False
-
-    chinese_count = _count_chinese_chars(translated)
-    total_length = len(translated)
-
-    if total_length == 0:
-        return False
-
-    chinese_ratio = chinese_count / total_length
-
-    return chinese_ratio >= MIN_CHINESE_RATIO
+    parts = []
+    for block in MarkdownIt().parse(translated):
+        if block.type != "inline":
+            continue
+        for token in block.children or []:
+            if token.type == "text":
+                # 裸 URL 和自动链接的显示文字仍会出现在 text 节点中。
+                parts.append(re.sub(r"https?://[^\s<>，。！？；、）]+", "", token.content, flags=re.I))
+    prose = "".join(parts).strip()
+    return len(re.findall(r"[\u4e00-\u9fff]", prose)) / len(prose) if prose else 0.0
 
 
 def _request_completion(
@@ -468,18 +457,15 @@ def translate_changelog(
             return ""
 
     translated = restore(document, candidate)
-    if not _check_translation_quality(translated):
-        chinese_count = _count_chinese_chars(translated)
-        chinese_ratio = chinese_count / len(translated) * 100 if translated else 0
+    ratio = _chinese_ratio(translated)
+    if ratio < MIN_CHINESE_RATIO:
         print(
-            f"翻译质量不合格 (中文占比: {chinese_ratio:.1f}%，"
-            f"要求 >= {MIN_CHINESE_RATIO * 100}%)"
+            f"翻译质量不合格 (正文中文占比: {ratio:.1%}，"
+            f"要求 >= {MIN_CHINESE_RATIO:.1%})"
         )
         return ""
 
-    chinese_count = _count_chinese_chars(translated)
-    chinese_ratio = chinese_count / len(translated) * 100
-    print(f"翻译完成 (中文占比: {chinese_ratio:.1f}%)")
+    print(f"翻译完成 (正文中文占比: {ratio:.1%})")
     translation_cache.set(
         content,
         model,
